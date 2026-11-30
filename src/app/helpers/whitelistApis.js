@@ -947,6 +947,22 @@ const API_LIST = {
         ROLE.BOOK_CREATOR,
       ],
     },
+    "/upload/questions/csv-upload": {
+      checksNeeded: ["ROLE_CHECK"],
+      ROLE_CHECK: [
+        ROLE.CONTENT_CREATOR,
+        ROLE.COURSE_CREATOR,
+        ROLE.BOOK_CREATOR,
+      ],
+    },
+    "/upload/questions/bulk-create": {
+      checksNeeded: ["ROLE_CHECK"],
+      ROLE_CHECK: [
+        ROLE.CONTENT_CREATOR,
+        ROLE.COURSE_CREATOR,
+        ROLE.BOOK_CREATOR
+      ],
+    },
     "/action/assessment/v3/itemsets/retire/:do_id": {
       checksNeeded: ["ROLE_CHECK"],
       ROLE_CHECK: [

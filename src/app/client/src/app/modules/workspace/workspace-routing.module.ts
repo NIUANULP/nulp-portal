@@ -7,7 +7,7 @@ import {
   BatchListComponent, BatchPageSectionComponent, UpdateBatchComponent,
   UpforreviewContentplayerComponent, ReviewsubmissionsContentplayerComponent,
   FlagConentplayerComponent, PublishedPopupComponent, RequestChangesPopupComponent, LimitedPublishedComponent,
-  AllContentComponent, FlagReviewerComponent, CollaboratingOnComponent, AllTextbooksComponent, NewCollectionEditorComponent, EventCreateComponent, AllMyEventsComponent } from './components';
+  AllContentComponent, FlagReviewerComponent, CollaboratingOnComponent, AllTextbooksComponent, NewCollectionEditorComponent, EventCreateComponent, AllMyEventsComponent, BulkUploadQuestionsComponent } from './components';
 import { AuthGuard } from '../core/guard/auth-gard.service';
 const telemetryEnv = 'workspace';
 const objectType = 'workspace';
@@ -93,6 +93,25 @@ const routes: Routes = [
                 type: 'view', mode: 'create', object: { type: objectType, ver: '1.0' }
               }, breadcrumbs: [{ label: 'Home', url: '/home' },
               { label: 'Profile', url: '/profile' }, { label: 'My Workspace', url: '' }]
+            }
+          },
+          {
+            path: 'bulk-upload-questions',
+            component: BulkUploadQuestionsComponent,
+            data: {
+              telemetry: {
+                env: telemetryEnv,
+                pageid: 'workspace-bulk-upload-questions',
+                uri: '/workspace/content/create/bulk-upload-questions',
+                type: 'view',
+                mode: 'create',
+                object: { type: objectType, ver: '1.0' }
+              },
+              breadcrumbs: [
+                { label: 'Home', url: '/home' },
+                { label: 'Profile', url: '/profile' },
+                { label: 'My Workspace', url: '' }
+              ]
             }
           },
           {

@@ -103,7 +103,7 @@ app.all([
   '/certreg/*', '/device/*', '/google/*', '/report/*', '/reports/*', '/v2/user/*', '/v1/sso/*', '/migrate/*', '/plugins/*', '/content-plugins/*',
   '/content-editor/telemetry','/discussion/*', '/collection-editor/telemetry', '/v1/user/*', '/sessionExpired', '/logoff', '/logout', '/assets/public/*', '/endSession',
   '/sso/sign-in/*','/v1/desktop/handleGauth', '/v1/desktop/google/auth/success', '/clearSession','/kendra/*','/dhiti/*', '/assessment/*','/cloudUpload/*', '/apple/auth/*',
-  '/uci/*','/directConnect/*','/profilePage/*','/custom/*','/custom_event/*','/polls/*','/custom_feedback/*','/learnathon/*','/get/users','/portal/auth/token'
+  '/uci/*','/directConnect/*','/profilePage/*','/custom/*','/custom_event/*','/polls/*','/custom_feedback/*','/learnathon/*','/get/users','/portal/auth/token', '/upload/*'
 ],
   session({
     secret: envHelper.PORTAL_SESSION_SECRET_KEY,
@@ -308,6 +308,7 @@ require("./routes/pollsRoute.js")(app)
 require("./routes/feedbackRoute.js")(app)
 require("./routes/learnathonRoute.js")(app)
 require("./routes/userCountHelper.js")(app)
+require("./routes/bulkUploadRoute.js")(app)
 app.get('/getGeneralisedResourcesBundles/:lang/:fileName', proxyUtils.addCorsHeaders, getGeneralisedResourcesBundles);
 
 app.get('/v1/user/session/start/:deviceId', (req, res) => {
