@@ -397,10 +397,25 @@
 // The .sb-mat__modal header styles in themes-material_UI.scss are not part of the build,
 // so the header layout and the ✕ are defined here.
 .sb-batch-modal {
+  // Never taller than the screen: the title and the Clear/Create buttons stay in view and the form
+  // scrolls between them. The dialog panel uses 'overflow-visible', so without this a long form
+  // (invite-only with the member picker) ran off the bottom of the screen with nothing to scroll.
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 6rem);
+
+  .mat-dialog-title,
+  .sb-mat__modal__actions {
+    flex: 0 0 auto;
+  }
+
   // the Semantic UI grids in the form have -1rem side margins (gutters only, no content), which made the
   // scrolling content area scroll sideways
   .sb-mat__modal__content {
+    flex: 1 1 auto;
+    min-height: 0;
     overflow-x: hidden;
+    overflow-y: auto;
   }
 
   .mat-dialog-title {
