@@ -194,15 +194,13 @@ export class BatchDetailsComponent implements OnInit, OnDestroy {
     this.batchList = _.filter(this.ongoingAndUpcomingBatchList, batch => {
       return (_.isEqual(batch.status, this.batchStatus));
     });
-    let showCreateBtn = true;
-    _.filter(this.ongoingAndUpcomingBatchList, batch => {
-      if (batch.status === 1 || batch.status === 0) {
-        showCreateBtn = false;
-        this.isExpiredBatchEditable = false;
-        return ;
-      }
-  });
-    this.showCreateBatchBtn = showCreateBtn; // this.ongoingAndUpcomingBatchList.length <= 0;
+    // Ended batches stay read-only while an ongoing or upcoming batch exists.
+    if (_.some(this.ongoingAndUpcomingBatchList, batch => batch.status === 1 || batch.status === 0)) {
+      this.isExpiredBatchEditable = false;
+    }
+    // "Create batch" is shown even when a batch is ongoing or upcoming, so the next cohort can be set up
+    // in advance. Who sees it is still decided by allowBatchCreation (CONTENT_CREATOR + course creator).
+    this.showCreateBatchBtn = true;
   }
   getJoinCourseBatchDetails() {
     this.showAllBatchList = false;
