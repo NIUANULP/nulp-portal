@@ -31,3 +31,4 @@ export * from './all-textbooks/all-textbooks.component';
 export * from './content-editors/new-collection-editor/new-collection-editor.component';
 export * from './event-create/event-create.component';
 export * from './all-my-events/all-my-events.component';
+export * from './bulk-upload-questions/bulk-upload-questions.component';
