@@ -458,7 +458,7 @@ describe('assessmentAttemptHelper', () => {
 
     it('gives up after the last re-send', async () => {
       const lms = makeLms();
-      const { pool, summary } = await runWith([pendingRow({ resend_count: 3 })], lms, { resendEnabled: true });
+      const { pool, summary } = await runWith([pendingRow({ resend_count: 2 })], lms, { resendEnabled: true });
       expect(summary.failed).to.equal(1);
       expect(sqlCalls(pool.query, "SET status = 'failed'")).to.have.length(1);
       expect(lmsCalls(lms, STATE_UPDATE)).to.have.length(0);
