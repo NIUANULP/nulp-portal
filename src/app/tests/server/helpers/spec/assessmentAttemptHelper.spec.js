@@ -319,9 +319,18 @@ describe('assessmentAttemptHelper', () => {
     const runWith = async (rows, lms, options) => {
       const pool = makePool({ query: { 'SELECT id': selectOnce(rows), 'SELECT events': { rows: [{ events: [{ eid: 'ASSESS' }] }] } } });
       const helper = await loadHelper(pool, lms);
-      const summary = await helper.reconcile(options);
+      // dry run unless a test turns re-sending on
+      const summary = await helper.reconcile({ resendEnabled: false, ...options });
       return { pool, summary };
     };
+
+    it('re-sends by default', async () => {
+      const pool = makePool({ query: { 'SELECT id': selectOnce([pendingRow()]), 'SELECT events': { rows: [{ events: [] }] } } });
+      const lms = makeLms();
+      const helper = await loadHelper(pool, lms);
+      expect((await helper.reconcile()).resent).to.equal(1);
+      expect(lmsCalls(lms, STATE_UPDATE)).to.have.length(1);
+    });
 
     it('skips the run when another instance holds the lock', async () => {
       const pool = makePool({ locked: false });

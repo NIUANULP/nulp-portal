@@ -24,9 +24,9 @@ const MAX_ROWS = 100000;
 const STATE_UPDATE_PATH = "course/v1/content/state/update";
 const STATE_READ_PATH = "course/v1/content/state/read";
 
-// Dry run: the job checks and marks scored rows, and only logs what it would
-// re-send. Turn on once a few nights of logs look right.
-const RESEND_ENABLED = false;
+// Re-send attempts that have no score. Set to false for a dry run: the job
+// then only checks, marks scored rows and logs what it would re-send.
+const RESEND_ENABLED = true;
 const MAX_RESENDS = 2;
 // Give Kafka and the aggregator time before treating an attempt as unscored.
 const MIN_AGE_HOURS = 2;
