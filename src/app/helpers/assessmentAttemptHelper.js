@@ -30,9 +30,10 @@ const RESEND_ENABLED = false;
 const MAX_RESENDS = 2;
 // Give Kafka and the aggregator time before treating an attempt as unscored.
 const MIN_AGE_HOURS = 2;
-// An attempt still without a score after this long is given up (e.g. the
-// learner's account was removed), instead of a login every night forever.
-const MAX_PENDING_DAYS = 14;
+// When the job can't re-send (login or score read keeps failing, or dry run),
+// an attempt still without a score after this long is given up, instead of a
+// login every night forever. Re-sends are limited by MAX_RESENDS instead.
+const MAX_PENDING_DAYS = 2;
 // Per-run budget, so a backlog (e.g. after a scoring outage) is spread over
 // several nights instead of one run working the live server for hours.
 const MAX_RUN_MINUTES = 60;
@@ -484,6 +485,8 @@ const runWithConcurrency = async (items, limit, worker) => {
 const isWorthResending = (saveStatus) =>
   !saveStatus || saveStatus === "SUCCESS" || saveStatus === "UNKNOWN" || /^HTTP_(5\d\d|401|403)$/.test(saveStatus);
 
+const isTooOld = (row) => Date.now() - new Date(row.created_at).getTime() > MAX_PENDING_DAYS * 24 * 3600 * 1000;
+
 const processRow = async (callLms, row, scores, summary, resendEnabled) => {
   const attempt = scores.get(row.attempt_id);
   if (attempt) {
@@ -494,6 +497,9 @@ const processRow = async (callLms, row, scores, summary, resendEnabled) => {
     summary.failed += 1;
   } else if (row.resend_count >= MAX_RESENDS) {
     await markFailed(row);
+    summary.failed += 1;
+  } else if (!resendEnabled && isTooOld(row)) {
+    await markFailed(row, `no score after ${MAX_PENDING_DAYS} days`);
     summary.failed += 1;
   } else if (!resendEnabled) {
     logger.info({ msg: "assessmentAttempt: would re-send (dry run)", attemptId: row.attempt_id, saveStatus: row.save_status });
@@ -511,19 +517,7 @@ const processRow = async (callLms, row, scores, summary, resendEnabled) => {
   }
 };
 
-const isTooOld = (row) => Date.now() - new Date(row.created_at).getTime() > MAX_PENDING_DAYS * 24 * 3600 * 1000;
-
 const processGroup = async (group, summary, resendEnabled) => {
-  // Still no score after MAX_PENDING_DAYS: give up without another login.
-  const tooOld = group.rows.filter(isTooOld);
-  for (const row of tooOld) {
-    await markFailed(row, `no score after ${MAX_PENDING_DAYS} days`).catch(() => {});
-    summary.failed += 1;
-  }
-  group.rows = group.rows.filter((row) => !tooOld.includes(row));
-  if (group.rows.length === 0) {
-    return;
-  }
   let callLms;
   let scores;
   try {
@@ -532,9 +526,16 @@ const processGroup = async (group, summary, resendEnabled) => {
   } catch (error) {
     summary.errors += group.rows.length;
     logger.error({ msg: "assessmentAttempt: could not read the learner's scores", userId: group.userId, courseId: group.courseId, error: error.message });
-    // Without a login id the job can never act as this learner: stop retrying.
-    const mark = group.loginId ? markChecked : markFailed;
-    await Promise.all(group.rows.map((row) => mark(row, error.message).catch(() => {})));
+    // Tried again next night, unless the job can never act as this learner
+    // (no login id) or the attempt is already past MAX_PENDING_DAYS.
+    await Promise.all(group.rows.map((row) => {
+      if (group.loginId && !isTooOld(row)) {
+        return markChecked(row, error.message).catch(() => {});
+      }
+      summary.failed += 1;
+      const reason = group.loginId ? `no score after ${MAX_PENDING_DAYS} days: ${error.message}` : error.message;
+      return markFailed(row, reason).catch(() => {});
+    }));
     return;
   }
   for (const row of group.rows) {

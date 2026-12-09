@@ -418,13 +418,33 @@ describe('assessmentAttemptHelper', () => {
       }
     });
 
-    it('gives up on an attempt still without a score after 14 days, without logging in', async () => {
-      const lms = makeLms();
-      const old = new Date(Date.now() - 15 * 24 * 3600 * 1000).toISOString();
-      const { pool, summary } = await runWith([pendingRow({ created_at: old })], lms, { resendEnabled: true });
-      expect(lms.called).to.equal(false);
-      expect(summary.failed).to.equal(1);
-      expect(sqlCalls(pool.query, "SET status = 'failed'")[0].args[1][1]).to.include('14 days');
+    describe('after 2 days without a score', () => {
+      const old = () => pendingRow({ created_at: new Date(Date.now() - 3 * 24 * 3600 * 1000).toISOString() });
+
+      it('still uses its re-sends, and still marks a found score', async () => {
+        const lms = makeLms();
+        const { summary } = await runWith([old()], lms, { resendEnabled: true });
+        expect(summary.resent).to.equal(1);
+        const found = await runWith([old()], makeLms({ scores: [{ attemptId: 'attempt-1', totalScore: 5, totalMaxScore: 10 }] }));
+        expect(found.summary.scored).to.equal(1);
+      });
+
+      it('gives up when the login keeps failing', async () => {
+        const { pool, summary } = await runWith([old()], makeLms({ login: () => Promise.reject(new Error('keycloak down')) }));
+        expect(summary.failed).to.equal(1);
+        expect(sqlCalls(pool.query, "SET status = 'failed'")[0].args[1][1]).to.include('2 days: login refused');
+      });
+
+      it('gives up in dry run instead of checking every night', async () => {
+        const { pool, summary } = await runWith([old()], makeLms());
+        expect(summary.wouldResend).to.equal(0);
+        expect(sqlCalls(pool.query, "SET status = 'failed'")[0].args[1][1]).to.include('2 days');
+      });
+
+      it('keeps a recent attempt pending when the login fails', async () => {
+        const { pool } = await runWith([pendingRow({ created_at: new Date().toISOString() })], makeLms({ login: () => Promise.reject(new Error('keycloak down')) }));
+        expect(sqlCalls(pool.query, "SET status = 'failed'")).to.have.length(0);
+      });
     });
 
     it('reports the whole table by status at the end of a run', async () => {
