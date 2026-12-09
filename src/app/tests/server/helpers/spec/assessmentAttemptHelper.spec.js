@@ -75,8 +75,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 const pendingRow = (overrides = {}) => Object.assign({
   id: '7', attempt_id: 'attempt-1', user_id: 'user-1', login_id: 'login-1', course_id: 'course-1', batch_id: 'batch-1',
-  content_id: 'do_1', assessment_ts: '1764567890123', events: [{ eid: 'ASSESS' }],
-  save_status: 'SUCCESS', status: 'pending', resend_count: 0, last_error: null,
+  content_id: 'do_1', assessment_ts: '1764567890123', save_status: 'SUCCESS', resend_count: 0,
 }, overrides);
 
 // pending rows on the first SELECT, none after (keyset pagination ends)
@@ -318,7 +317,7 @@ describe('assessmentAttemptHelper', () => {
   describe('reconcile', () => {
     const lmsCalls = (axios, path) => axios.getCalls().filter((call) => call.args[0].url.endsWith(path));
     const runWith = async (rows, lms, options) => {
-      const pool = makePool({ query: { 'SELECT id': selectOnce(rows) } });
+      const pool = makePool({ query: { 'SELECT id': selectOnce(rows), 'SELECT events': { rows: [{ events: [{ eid: 'ASSESS' }] }] } } });
       const helper = await loadHelper(pool, lms);
       const summary = await helper.reconcile(options);
       return { pool, summary };
@@ -332,11 +331,42 @@ describe('assessmentAttemptHelper', () => {
       expect(pool.client.release.called).to.equal(true);
     });
 
-    it('selects pending rows plus recent rows that gave up', async () => {
+    it('selects only pending rows, without their answers', async () => {
       const { pool } = await runWith([], makeLms());
       const select = sqlCalls(pool.query, 'SELECT id')[0];
-      expect(select.args[0]).to.include("status = 'failed' AND resend_count >= $4");
-      expect(select.args[1]).to.deep.equal([0, 2, 500, 3, 7]);
+      expect(select.args[0]).to.include("status = 'pending'");
+      expect(select.args[0]).to.not.include('failed');
+      expect(select.args[0]).to.not.include('events');
+      expect(select.args[1]).to.deep.equal([0, 2, 500]);
+    });
+
+    it("loads an attempt's answers only to re-send it", async () => {
+      const dryRun = await runWith([pendingRow()], makeLms());
+      expect(sqlCalls(dryRun.pool.query, 'SELECT events')).to.have.length(0);
+      const lms = makeLms();
+      const { pool } = await runWith([pendingRow()], lms, { resendEnabled: true });
+      expect(sqlCalls(pool.query, 'SELECT events')[0].args[1]).to.deep.equal(['7']);
+      expect(lmsCalls(lms, STATE_UPDATE)[0].args[0].data.request.assessments[0].events).to.deep.equal([{ eid: 'ASSESS' }]);
+    });
+
+    it('records an error when the attempt was removed before its re-send', async () => {
+      const pool = makePool({ query: { 'SELECT id': selectOnce([pendingRow()]) } });
+      const lms = makeLms();
+      const helper = await loadHelper(pool, lms);
+      await helper.reconcile({ resendEnabled: true });
+      expect(lmsCalls(lms, STATE_UPDATE)).to.have.length(0);
+      expect(sqlCalls(pool.query, 'resend_count = resend_count + 1')[0].args[1][1]).to.include('no longer stored');
+    });
+
+    it('stops at the per-run limit and leaves the rest for the next night', async () => {
+      const lms = makeLms();
+      const { summary } = await runWith([
+        pendingRow(),
+        pendingRow({ id: '8', attempt_id: 'attempt-2', user_id: 'user-2', login_id: 'login-2' }),
+        pendingRow({ id: '9', attempt_id: 'attempt-3', user_id: 'user-3', login_id: 'login-3' }),
+      ], lms, { maxGroups: 2 });
+      expect(lmsCalls(lms, 'content/state/read')).to.have.length(2);
+      expect(summary.stoppedEarly).to.equal(true);
     });
 
     it('marks an attempt scored when the LMS has its score', async () => {
@@ -432,17 +462,6 @@ describe('assessmentAttemptHelper', () => {
       expect(summary.failed).to.equal(1);
       expect(sqlCalls(pool.query, "SET status = 'failed'")).to.have.length(1);
       expect(lmsCalls(lms, STATE_UPDATE)).to.have.length(0);
-    });
-
-    it('marks a given-up attempt scored when its score arrives late, and never re-sends it', async () => {
-      const failedRow = pendingRow({ status: 'failed', resend_count: 3, last_error: 'old error' });
-      const late = await runWith([failedRow], makeLms({ scores: [{ attemptId: 'attempt-1', totalScore: 1, totalMaxScore: 10 }] }), { resendEnabled: true });
-      expect(late.summary.scored).to.equal(1);
-      const lms = makeLms();
-      const still = await runWith([failedRow], lms, { resendEnabled: true });
-      expect(lmsCalls(lms, STATE_UPDATE)).to.have.length(0);
-      expect(sqlCalls(still.pool.query, "SET status = 'failed'")).to.have.length(0);
-      expect(sqlCalls(still.pool.query, 'SET last_error')[0].args[1]).to.deep.equal(['7', 'old error']);
     });
 
     it('never acts when the token belongs to someone else', async () => {

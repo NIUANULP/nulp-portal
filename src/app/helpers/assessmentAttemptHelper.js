@@ -30,12 +30,13 @@ const RESEND_ENABLED = false;
 const MAX_RESENDS = 3;
 // Give Kafka and the aggregator time before treating an attempt as unscored.
 const MIN_AGE_HOURS = 2;
-// After giving up, keep checking (never re-sending) this long, in case a
-// re-send is scored late (e.g. after a scoring outage).
-const RECHECK_FAILED_DAYS = 7;
 // An attempt still without a score after this long is given up (e.g. the
 // learner's account was removed), instead of a login every night forever.
 const MAX_PENDING_DAYS = 14;
+// Per-run budget, so a backlog (e.g. after a scoring outage) is spread over
+// several nights instead of one run working the live server for hours.
+const MAX_RUN_MINUTES = 60;
+const MAX_GROUPS_PER_RUN = 2000;
 // Capture limits, so one account can't fill the table or push others out.
 const MAX_EVENTS = 1000;
 const MAX_EVENTS_BYTES = 1024 * 1024;
@@ -422,7 +423,12 @@ const buildResendRequest = (row) => {
 };
 
 const resend = async (callLms, row) => {
-  const response = await callLms("patch", STATE_UPDATE_PATH, buildResendRequest(row));
+  // Answers are loaded only for the attempt being re-sent, never a whole page.
+  const { rows } = await pool.query(`SELECT events FROM ${TABLE} WHERE id = $1`, [row.id]);
+  if (!rows[0]) {
+    throw new Error("attempt is no longer stored");
+  }
+  const response = await callLms("patch", STATE_UPDATE_PATH, buildResendRequest({ ...row, events: rows[0].events }));
   const result = response.data && response.data.result && response.data.result[row.content_id];
   if (result !== "SUCCESS") {
     throw new Error(`state/update answered ${result === undefined ? "UNKNOWN" : result}`);
@@ -483,9 +489,6 @@ const processRow = async (callLms, row, scores, summary, resendEnabled) => {
   if (attempt) {
     await markScored(row, attempt);
     summary.scored += 1;
-  } else if (row.status === "failed") {
-    // Already gave up: only checked, in case a re-send is scored late.
-    await markChecked(row, row.last_error);
   } else if (!isWorthResending(row.save_status)) {
     await markFailed(row, `not re-sent, the save was refused: ${row.save_status}`);
     summary.failed += 1;
@@ -512,7 +515,7 @@ const isTooOld = (row) => Date.now() - new Date(row.created_at).getTime() > MAX_
 
 const processGroup = async (group, summary, resendEnabled) => {
   // Still no score after MAX_PENDING_DAYS: give up without another login.
-  const tooOld = group.rows.filter((row) => row.status === "pending" && isTooOld(row));
+  const tooOld = group.rows.filter(isTooOld);
   for (const row of tooOld) {
     await markFailed(row, `no score after ${MAX_PENDING_DAYS} days`).catch(() => {});
     summary.failed += 1;
@@ -545,28 +548,39 @@ const processGroup = async (group, summary, resendEnabled) => {
   }
 };
 
-const runReconcile = async (resendEnabled) => {
-  const summary = { checked: 0, scored: 0, resent: 0, wouldResend: 0, failed: 0, errors: 0 };
+const runReconcile = async (resendEnabled, maxGroups) => {
+  const summary = { checked: 0, scored: 0, resent: 0, wouldResend: 0, failed: 0, errors: 0, stoppedEarly: false };
+  const startedAt = Date.now();
+  let groupsStarted = 0;
+  // Oldest first; whatever is left over is picked up the next night.
+  const outOfBudget = () => {
+    summary.stoppedEarly = groupsStarted >= maxGroups || Date.now() - startedAt > MAX_RUN_MINUTES * 60 * 1000;
+    return summary.stoppedEarly;
+  };
   let lastId = 0;
-  for (;;) {
+  while (!outOfBudget()) {
     const { rows } = await pool.query(
       `SELECT id, attempt_id, user_id, login_id, course_id, batch_id, content_id, assessment_ts,
-              events, save_status, status, resend_count, last_error, created_at
+              save_status, resend_count, created_at
          FROM ${TABLE}
         WHERE id > $1
+          AND status = 'pending'
           AND created_at < now() - ($2 * interval '1 hour')
-          AND (status = 'pending'
-               OR (status = 'failed' AND resend_count >= $4 AND created_at > now() - ($5 * interval '1 day')))
         ORDER BY id
         LIMIT $3`,
-      [lastId, MIN_AGE_HOURS, PAGE_SIZE, MAX_RESENDS, RECHECK_FAILED_DAYS]
+      [lastId, MIN_AGE_HOURS, PAGE_SIZE]
     );
     if (rows.length === 0) {
       break;
     }
     lastId = rows[rows.length - 1].id;
-    await runWithConcurrency(groupRows(rows), CONCURRENCY,
-      (group) => processGroup(group, summary, resendEnabled));
+    await runWithConcurrency(groupRows(rows), CONCURRENCY, async (group) => {
+      if (outOfBudget()) {
+        return;
+      }
+      groupsStarted += 1;
+      await processGroup(group, summary, resendEnabled);
+    });
   }
   return summary;
 };
@@ -576,7 +590,7 @@ const runReconcile = async (resendEnabled) => {
  * Only one portal instance runs it at a time (Postgres advisory lock held on
  * one dedicated connection).
  */
-const reconcile = async ({ resendEnabled = RESEND_ENABLED } = {}) => {
+const reconcile = async ({ resendEnabled = RESEND_ENABLED, maxGroups = MAX_GROUPS_PER_RUN } = {}) => {
   if (!enabled && !(await ensureTable())) {
     return null;
   }
@@ -590,7 +604,7 @@ const reconcile = async ({ resendEnabled = RESEND_ENABLED } = {}) => {
       logger.info({ msg: "assessmentAttempt: reconcile already running on another instance, skipping" });
       return null;
     }
-    const summary = await runReconcile(resendEnabled);
+    const summary = await runReconcile(resendEnabled, maxGroups);
     // Whole-table counts, so attempts left without a score are visible in
     // the logs every night, not lost silently.
     const { rows: totals } = await pool.query(`SELECT status, count(*)::int AS n FROM ${TABLE} GROUP BY status`);
