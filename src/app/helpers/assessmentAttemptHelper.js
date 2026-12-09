@@ -17,7 +17,7 @@ const axios = require("axios");
 const cron = require("node-cron");
 const { logger } = require("@project-sunbird/logger");
 const envHelper = require("./environmentVariablesHelper.js");
-const { pool } = require("./postgresqlConfig.js");
+const { attemptPool: pool } = require("./postgresqlConfig.js");
 
 const TABLE = "assessment_attempts";
 const MAX_ROWS = 100000;
@@ -34,13 +34,15 @@ const MIN_AGE_HOURS = 2;
 // an attempt still without a score after this long is given up, instead of a
 // login every night forever. Re-sends are limited by MAX_RESENDS instead.
 const MAX_PENDING_DAYS = 2;
-// Per-run budget, so a backlog (e.g. after a scoring outage) is spread over
-// several nights instead of one run working the live server for hours.
+// Per-run time budget, so a backlog (e.g. after a scoring outage) is spread
+// over several nights instead of one run working the live server for hours.
 const MAX_RUN_MINUTES = 60;
-const MAX_GROUPS_PER_RUN = 2000;
+// A row the job handled less than this long ago is skipped, so a second run
+// the same night (instance clock skew, restart) can't re-send it again.
+const RECHECK_AFTER_HOURS = 20;
 // Capture limits, so one account can't fill the table or push others out.
 const MAX_EVENTS = 1000;
-const MAX_EVENTS_BYTES = 1024 * 1024;
+const MAX_EVENTS_CHARS = 1024 * 1024;
 const MAX_ATTEMPTS_PER_USER_HOUR = 30;
 // A hung Keycloak or LMS call must not stall the run (and its lock) for good.
 const HTTP_TIMEOUT_MS = 15000;
@@ -139,7 +141,8 @@ const attemptsFromRequest = (req) => {
   }
   const userId = request.userId;
   const sessionUserId = req.session && req.session.userId;
-  if (!isNonEmptyString(userId) || (sessionUserId && sessionUserId !== userId)) {
+  // Only the logged-in learner's own attempts; never trust a body userId alone.
+  if (!isNonEmptyString(userId) || sessionUserId !== userId) {
     return [];
   }
   return assessments
@@ -159,17 +162,26 @@ const attemptsFromRequest = (req) => {
       courseId: assessment.courseId,
       batchId: assessment.batchId,
       contentId: assessment.contentId,
-      assessmentTs: Number.isFinite(Number(assessment.assessmentTs)) ? Number(assessment.assessmentTs) : null,
+      assessmentTs: Number.isSafeInteger(Number(assessment.assessmentTs)) ? Number(assessment.assessmentTs) : null,
       events: assessment.events,
     }));
 };
 
+const tooLarge = (attempt, size) => {
+  logger.error({ msg: "assessmentAttempt: attempt too large, not recorded", attemptId: attempt.attemptId, events: attempt.events.length, size });
+};
+
 const insertAttempt = async (attempt) => {
-  const events = JSON.stringify(attempt.events);
   // A real attempt is a few hundred events and well under 1 MB; anything
-  // bigger is not stored, so one account can't fill the table.
-  if (attempt.events.length > MAX_EVENTS || events.length > MAX_EVENTS_BYTES) {
-    logger.error({ msg: "assessmentAttempt: attempt too large, not recorded", attemptId: attempt.attemptId, events: attempt.events.length, bytes: events.length });
+  // bigger is not stored, so one account can't fill the table. The count is
+  // checked first, so a huge body is never serialised.
+  if (attempt.events.length > MAX_EVENTS) {
+    tooLarge(attempt, null);
+    return;
+  }
+  const events = JSON.stringify(attempt.events);
+  if (events.length > MAX_EVENTS_CHARS) {
+    tooLarge(attempt, events.length);
     return;
   }
   // The INSERT is skipped (no row returned) once this learner has recorded
@@ -257,8 +269,8 @@ const recordSaveStatus = (req, statusCode, data) => {
             SET save_status = CASE WHEN save_status = 'SUCCESS' THEN save_status ELSE $2 END,
                 status = CASE WHEN $2 = 'SUCCESS' AND status = 'failed' THEN 'pending' ELSE status END,
                 resend_count = CASE WHEN $2 = 'SUCCESS' AND status = 'failed' THEN 0 ELSE resend_count END
-          WHERE attempt_id = $1`,
-        [attempt.attemptId, saveStatusFor(statusCode, data, attempt.contentId)])
+          WHERE attempt_id = $1 AND user_id = $3`,
+        [attempt.attemptId, saveStatusFor(statusCode, data, attempt.contentId), attempt.userId])
     )))
     .catch((error) => {
       logger.error({ msg: "assessmentAttempt: could not record save status", error: error.message });
@@ -281,13 +293,19 @@ const recordScoresSeen = (req, statusCode, data) => {
     return;
   }
   const seen = [];
-  ((data && data.result && data.result.contentList) || []).forEach((content) => {
-    (Array.isArray(content && content.score) ? content.score : []).forEach((attempt) => {
-      if (attempt && isNonEmptyString(attempt.attemptId)) {
-        seen.push(attempt);
-      }
+  try {
+    const contentList = data && data.result && data.result.contentList;
+    (Array.isArray(contentList) ? contentList : []).forEach((content) => {
+      (Array.isArray(content && content.score) ? content.score : []).forEach((attempt) => {
+        if (attempt && isNonEmptyString(attempt.attemptId)) {
+          seen.push(attempt);
+        }
+      });
     });
-  });
+  } catch (error) {
+    logger.error({ msg: "assessmentAttempt: could not read seen scores", error: error.message });
+    return;
+  }
   if (seen.length === 0) {
     return;
   }
@@ -472,7 +490,11 @@ const runWithConcurrency = async (items, limit, worker) => {
     while (next < items.length) {
       const item = items[next];
       next += 1;
-      await worker(item);
+      try {
+        await worker(item);
+      } catch (error) {
+        logger.error({ msg: "assessmentAttempt: unexpected error in reconcile", error: error.message });
+      }
     }
   });
   await Promise.all(lanes);
@@ -506,6 +528,8 @@ const processRow = async (callLms, row, scores, summary, resendEnabled) => {
     await markChecked(row, null);
     summary.wouldResend += 1;
   } else {
+    // A failed re-send (timeout, 5xx, refusal) also uses up one of MAX_RESENDS,
+    // by choice: the attempt is given up after MAX_RESENDS nights either way.
     let error = null;
     try {
       await resend(callLms, row);
@@ -549,17 +573,18 @@ const processGroup = async (group, summary, resendEnabled) => {
   }
 };
 
-const runReconcile = async (resendEnabled, maxGroups) => {
+const runReconcile = async (resendEnabled, maxRunMs) => {
   const summary = { checked: 0, scored: 0, resent: 0, wouldResend: 0, failed: 0, errors: 0, stoppedEarly: false };
   const startedAt = Date.now();
-  let groupsStarted = 0;
-  // Oldest first; whatever is left over is picked up the next night.
-  const outOfBudget = () => {
-    summary.stoppedEarly = groupsStarted >= maxGroups || Date.now() - startedAt > MAX_RUN_MINUTES * 60 * 1000;
+  // Oldest first; whatever is left when time is up is picked up the next night.
+  const timeUp = () => {
+    if (Date.now() - startedAt >= maxRunMs) {
+      summary.stoppedEarly = true;
+    }
     return summary.stoppedEarly;
   };
   let lastId = 0;
-  while (!outOfBudget()) {
+  while (!timeUp()) {
     const { rows } = await pool.query(
       `SELECT id, attempt_id, user_id, login_id, course_id, batch_id, content_id, assessment_ts,
               save_status, resend_count, created_at
@@ -567,20 +592,19 @@ const runReconcile = async (resendEnabled, maxGroups) => {
         WHERE id > $1
           AND status = 'pending'
           AND created_at < now() - ($2 * interval '1 hour')
+          AND (checked_at IS NULL OR checked_at < now() - ($4 * interval '1 hour'))
         ORDER BY id
         LIMIT $3`,
-      [lastId, MIN_AGE_HOURS, PAGE_SIZE]
+      [lastId, MIN_AGE_HOURS, PAGE_SIZE, RECHECK_AFTER_HOURS]
     );
     if (rows.length === 0) {
       break;
     }
     lastId = rows[rows.length - 1].id;
     await runWithConcurrency(groupRows(rows), CONCURRENCY, async (group) => {
-      if (outOfBudget()) {
-        return;
+      if (!timeUp()) {
+        await processGroup(group, summary, resendEnabled);
       }
-      groupsStarted += 1;
-      await processGroup(group, summary, resendEnabled);
     });
   }
   return summary;
@@ -591,7 +615,7 @@ const runReconcile = async (resendEnabled, maxGroups) => {
  * Only one portal instance runs it at a time (Postgres advisory lock held on
  * one dedicated connection).
  */
-const reconcile = async ({ resendEnabled = RESEND_ENABLED, maxGroups = MAX_GROUPS_PER_RUN } = {}) => {
+const reconcile = async ({ resendEnabled = RESEND_ENABLED, maxRunMs = MAX_RUN_MINUTES * 60 * 1000 } = {}) => {
   if (!enabled && !(await ensureTable())) {
     return null;
   }
@@ -605,7 +629,7 @@ const reconcile = async ({ resendEnabled = RESEND_ENABLED, maxGroups = MAX_GROUP
       logger.info({ msg: "assessmentAttempt: reconcile already running on another instance, skipping" });
       return null;
     }
-    const summary = await runReconcile(resendEnabled, maxGroups);
+    const summary = await runReconcile(resendEnabled, maxRunMs);
     // Whole-table counts, so attempts left without a score are visible in
     // the logs every night, not lost silently.
     const { rows: totals } = await pool.query(`SELECT status, count(*)::int AS n FROM ${TABLE} GROUP BY status`);

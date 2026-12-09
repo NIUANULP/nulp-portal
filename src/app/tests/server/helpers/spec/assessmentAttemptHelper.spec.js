@@ -46,7 +46,7 @@ const makeLms = ({ scores = [], update = 'SUCCESS', login } = {}) => sinon.stub(
 });
 
 const loadHelper = async (pool, axios = makeLms()) => {
-  mock('../../../../helpers/postgresqlConfig.js', { pool });
+  mock('../../../../helpers/postgresqlConfig.js', { attemptPool: pool });
   mock('../../../../helpers/environmentVariablesHelper.js', {
     api_base_url: 'https://dev.example', PORTAL_API_AUTH_TOKEN: 'api-key',
     PORTAL_AUTH_SERVER_URL: 'https://dev.example/auth', PORTAL_REALM: 'sunbird',
@@ -153,7 +153,16 @@ describe('assessmentAttemptHelper', () => {
       const helper = await loadHelper(pool);
       helper.captureAttempt(stateUpdateReq([assessment()], 'someone-else'), {}, sinon.stub());
       helper.captureAttempt(stateUpdateReq([assessment({ userId: 'someone-else' })]), {}, sinon.stub());
+      helper.captureAttempt(Object.assign(stateUpdateReq([assessment()]), { session: undefined }), {}, sinon.stub());
       expect(pool.query.called).to.equal(false);
+    });
+
+    it('stores an out-of-range attempt time as null instead of losing the attempt', async () => {
+      const pool = makePool();
+      const helper = await loadHelper(pool);
+      helper.captureAttempt(stateUpdateReq([assessment({ assessmentTs: '1e30' })]), {}, sinon.stub());
+      await flush();
+      expect(sqlCalls(pool.query, 'INSERT INTO')[0].args[1][5]).to.equal(null);
     });
 
     it('swallows database errors', async () => {
@@ -277,6 +286,18 @@ describe('assessmentAttemptHelper', () => {
       expect(sql).to.include("WHEN $2 = 'SUCCESS' AND status = 'failed' THEN 'pending'");
     });
 
+    it("only updates the requesting learner's row", async () => {
+      const pool = makePool();
+      const helper = await loadHelper(pool);
+      const req = stateUpdateReq([assessment()]);
+      helper.captureAttempt(req, {}, sinon.stub());
+      helper.recordSaveStatus(req, 200, { result: { do_1: 'SUCCESS' } });
+      await flush();
+      const update = sqlCalls(pool.query, 'SET save_status')[0];
+      expect(update.args[0]).to.include('AND user_id = $3');
+      expect(update.args[1][2]).to.equal('user-1');
+    });
+
     it('does nothing for requests that were not captured', async () => {
       const pool = makePool();
       const helper = await loadHelper(pool);
@@ -310,6 +331,8 @@ describe('assessmentAttemptHelper', () => {
       helper.recordScoresSeen(readReq(), 500, readData);
       helper.recordScoresSeen(readReq({ session: {} }), 200, readData);
       helper.recordScoresSeen(readReq(), 200, { result: { contentList: [{ score: [{ totalScore: 1 }] }] } });
+      helper.recordScoresSeen(readReq(), 200, { result: { contentList: 'not a list' } });
+      helper.recordScoresSeen(readReq(), 200, { result: { contentList: [null, { score: 'x' }] } });
       expect(pool.query.called).to.equal(false);
     });
   });
@@ -346,7 +369,9 @@ describe('assessmentAttemptHelper', () => {
       expect(select.args[0]).to.include("status = 'pending'");
       expect(select.args[0]).to.not.include('failed');
       expect(select.args[0]).to.not.include('events');
-      expect(select.args[1]).to.deep.equal([0, 2, 500]);
+      // a row handled in the last 20 hours is skipped, so a second run the same night can't re-send it
+      expect(select.args[0]).to.include('checked_at IS NULL OR checked_at < now() - ($4');
+      expect(select.args[1]).to.deep.equal([0, 2, 500, 20]);
     });
 
     it("loads an attempt's answers only to re-send it", async () => {
@@ -367,15 +392,17 @@ describe('assessmentAttemptHelper', () => {
       expect(sqlCalls(pool.query, 'resend_count = resend_count + 1')[0].args[1][1]).to.include('no longer stored');
     });
 
-    it('stops at the per-run limit and leaves the rest for the next night', async () => {
+    it('stops when the run is out of time and leaves the rest for the next night', async () => {
       const lms = makeLms();
-      const { summary } = await runWith([
-        pendingRow(),
-        pendingRow({ id: '8', attempt_id: 'attempt-2', user_id: 'user-2', login_id: 'login-2' }),
-        pendingRow({ id: '9', attempt_id: 'attempt-3', user_id: 'user-3', login_id: 'login-3' }),
-      ], lms, { maxGroups: 2 });
-      expect(lmsCalls(lms, 'content/state/read')).to.have.length(2);
+      const { pool, summary } = await runWith([pendingRow()], lms, { maxRunMs: 0 });
+      expect(lms.called).to.equal(false);
+      expect(sqlCalls(pool.query, 'SELECT id')).to.have.length(0);
       expect(summary.stoppedEarly).to.equal(true);
+    });
+
+    it('does not report stopping early when it finished in time', async () => {
+      const { summary } = await runWith([pendingRow()], makeLms());
+      expect(summary.stoppedEarly).to.equal(false);
     });
 
     it('marks an attempt scored when the LMS has its score', async () => {
