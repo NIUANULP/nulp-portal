@@ -1,0 +1,637 @@
+/**
+ * @file
+ * @description Keeps a copy of every assessment attempt that passes through the
+ * portal on its way to the LMS (content/state/update), and runs a nightly job
+ * that checks each attempt got a score and re-sends the ones that did not.
+ *
+ * Attempts are lost when the save fails, when the LMS refuses it (e.g. "BATCH
+ * NOT STARTED OR BATCH CLOSED") or when the save succeeds but the score never
+ * arrives (Kafka lag, assessment aggregator down). Re-sending the recorded
+ * request runs it through the normal scoring pipeline again; the LMS stores
+ * scores by attemptId, so a re-send replaces the attempt, never duplicates it.
+ *
+ * Rows live in the NULP Postgres (elite_system_db_*), capped at MAX_ROWS: each
+ * new row pushes out the oldest.
+ */
+const axios = require("axios");
+const cron = require("node-cron");
+const { logger } = require("@project-sunbird/logger");
+const envHelper = require("./environmentVariablesHelper.js");
+const { pool } = require("./postgresqlConfig.js");
+
+const TABLE = "assessment_attempts";
+const MAX_ROWS = 100000;
+const STATE_UPDATE_PATH = "course/v1/content/state/update";
+const STATE_READ_PATH = "course/v1/content/state/read";
+
+// Dry run: the job checks and marks scored rows, and only logs what it would
+// re-send. Turn on once a few nights of logs look right.
+const RESEND_ENABLED = false;
+const MAX_RESENDS = 3;
+// Give Kafka and the aggregator time before treating an attempt as unscored.
+const MIN_AGE_HOURS = 2;
+// After giving up, keep checking (never re-sending) this long, in case a
+// re-send is scored late (e.g. after a scoring outage).
+const RECHECK_FAILED_DAYS = 7;
+// An attempt still without a score after this long is given up (e.g. the
+// learner's account was removed), instead of a login every night forever.
+const MAX_PENDING_DAYS = 14;
+// Capture limits, so one account can't fill the table or push others out.
+const MAX_EVENTS = 1000;
+const MAX_EVENTS_BYTES = 1024 * 1024;
+const MAX_ATTEMPTS_PER_USER_HOUR = 30;
+// A hung Keycloak or LMS call must not stall the run (and its lock) for good.
+const HTTP_TIMEOUT_MS = 15000;
+const PAGE_SIZE = 500;
+const CONCURRENCY = 5;
+const DEFAULT_CRON = "0 0 * * *"; // 00:00 IST (midnight)
+const CRON_TIMEZONE = "Asia/Kolkata";
+// Postgres advisory lock ids, so only one portal instance does each job.
+const SETUP_LOCK_ID = 740390201;
+const RECONCILE_LOCK_ID = 740390202;
+
+const CREATE_TABLE_SQL = `
+  CREATE TABLE IF NOT EXISTS ${TABLE} (
+    id            BIGSERIAL PRIMARY KEY,
+    attempt_id    TEXT NOT NULL UNIQUE,
+    user_id       TEXT NOT NULL,
+    login_id      TEXT,
+    course_id     TEXT NOT NULL,
+    batch_id      TEXT NOT NULL,
+    content_id    TEXT NOT NULL,
+    assessment_ts BIGINT,
+    events        JSONB NOT NULL,
+    save_status   TEXT,
+    status        TEXT NOT NULL DEFAULT 'pending',
+    score         NUMERIC,
+    max_score     NUMERIC,
+    resend_count  SMALLINT NOT NULL DEFAULT 0,
+    last_error    TEXT,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    checked_at    TIMESTAMPTZ
+  )`;
+const CREATE_INDEX_SQL = [
+  `CREATE INDEX IF NOT EXISTS ${TABLE}_pending_idx ON ${TABLE} (id) WHERE status = 'pending'`,
+  // Per-learner lookups: the capture rate limit and login-name refresh.
+  `CREATE INDEX IF NOT EXISTS ${TABLE}_user_idx ON ${TABLE} (user_id, created_at)`,
+];
+
+// Capture and the job stay off until the table is known to exist.
+let enabled = false;
+let lastSetupTry = 0;
+const SETUP_RETRY_MS = 5 * 60 * 1000;
+
+const isNonEmptyString = (value) => typeof value === "string" && value.length > 0;
+const shorten = (text) => String(text).slice(0, 500);
+
+// A connection held across awaits (setup lock, nightly-job lock) is outside
+// the pool's error handling; a dropped connection would otherwise be an
+// unhandled 'error' that exits the portal.
+const connectClient = async () => {
+  const client = await pool.connect();
+  client.on("error", (error) => logger.error({ msg: "assessmentAttempt: database connection error", error: error.message }));
+  return client;
+};
+
+const ensureTable = async () => {
+  lastSetupTry = Date.now();
+  let client;
+  try {
+    client = await connectClient();
+    await client.query("SELECT pg_advisory_lock($1)", [SETUP_LOCK_ID]);
+    try {
+      await client.query(CREATE_TABLE_SQL);
+      for (const sql of CREATE_INDEX_SQL) {
+        await client.query(sql);
+      }
+    } finally {
+      await client.query("SELECT pg_advisory_unlock($1)", [SETUP_LOCK_ID]);
+    }
+    enabled = true;
+  } catch (error) {
+    enabled = false;
+    logger.error({ msg: `assessmentAttempt: could not create ${TABLE}, capture and reconcile are off`, error: error.message });
+  } finally {
+    if (client) {
+      client.release();
+    }
+  }
+  return enabled;
+};
+
+// Postgres was down when the portal started: try setup again now and then,
+// so recording comes back without a restart.
+const retrySetupSoon = () => {
+  if (!enabled && Date.now() - lastSetupTry > SETUP_RETRY_MS) {
+    void ensureTable();
+  }
+};
+
+// One row per assessment in a state/update body. Skips entries that are
+// incomplete or for a user other than the one making the request.
+const attemptsFromRequest = (req) => {
+  const request = req.body && req.body.request;
+  const assessments = request && request.assessments;
+  if (!Array.isArray(assessments) || assessments.length === 0) {
+    return [];
+  }
+  const userId = request.userId;
+  const sessionUserId = req.session && req.session.userId;
+  if (!isNonEmptyString(userId) || (sessionUserId && sessionUserId !== userId)) {
+    return [];
+  }
+  return assessments
+    .filter((assessment) =>
+      assessment &&
+      isNonEmptyString(assessment.attemptId) &&
+      isNonEmptyString(assessment.contentId) &&
+      isNonEmptyString(assessment.courseId) &&
+      isNonEmptyString(assessment.batchId) &&
+      (!assessment.userId || assessment.userId === userId) &&
+      Array.isArray(assessment.events))
+    .map((assessment) => ({
+      attemptId: assessment.attemptId,
+      userId,
+      // Login name, so the nightly job can act as this learner.
+      loginId: (req.session && req.session.userName) || null,
+      courseId: assessment.courseId,
+      batchId: assessment.batchId,
+      contentId: assessment.contentId,
+      assessmentTs: Number.isFinite(Number(assessment.assessmentTs)) ? Number(assessment.assessmentTs) : null,
+      events: assessment.events,
+    }));
+};
+
+const insertAttempt = async (attempt) => {
+  const events = JSON.stringify(attempt.events);
+  // A real attempt is a few hundred events and well under 1 MB; anything
+  // bigger is not stored, so one account can't fill the table.
+  if (attempt.events.length > MAX_EVENTS || events.length > MAX_EVENTS_BYTES) {
+    logger.error({ msg: "assessmentAttempt: attempt too large, not recorded", attemptId: attempt.attemptId, events: attempt.events.length, bytes: events.length });
+    return;
+  }
+  // The INSERT is skipped (no row returned) once this learner has recorded
+  // MAX_ATTEMPTS_PER_USER_HOUR attempts in the last hour, so one account
+  // can't push everyone else's attempts out of the cap.
+  const { rows } = await pool.query(
+    `INSERT INTO ${TABLE}
+       (attempt_id, user_id, course_id, batch_id, content_id, assessment_ts, events, login_id)
+     SELECT $1, $2, $3, $4, $5, $6::bigint, $7::jsonb, $8
+      WHERE (SELECT count(*) FROM ${TABLE} WHERE user_id = $2 AND created_at > now() - interval '1 hour') < $9
+     ON CONFLICT (attempt_id) DO NOTHING
+     RETURNING id`,
+    [attempt.attemptId, attempt.userId, attempt.courseId, attempt.batchId,
+      attempt.contentId, attempt.assessmentTs, events, attempt.loginId, MAX_ATTEMPTS_PER_USER_HOUR]
+  );
+  if (attempt.loginId) {
+    // Login names can change; keep the latest on rows the job may still need.
+    await pool.query(
+      `UPDATE ${TABLE} SET login_id = $2 WHERE user_id = $1 AND status <> 'scored' AND login_id IS DISTINCT FROM $2`,
+      [attempt.userId, attempt.loginId]
+    );
+  }
+  const newId = rows[0] && Number(rows[0].id);
+  // Cap: every insert pushes out whatever falls more than MAX_ROWS ids back.
+  if (newId > MAX_ROWS) {
+    await pool.query(`DELETE FROM ${TABLE} WHERE id <= $1`, [newId - MAX_ROWS]);
+  }
+};
+
+/**
+ * Express middleware for the /content/* proxy chain. Must run after the
+ * token and whitelist (owner) checks, so only a learner's own attempts are
+ * recorded. Never waits on the database and never blocks the save.
+ */
+const captureAttempt = (req, res, next) => {
+  try {
+    retrySetupSoon();
+    if (enabled && req.params && req.params[0] === STATE_UPDATE_PATH) {
+      const attempts = attemptsFromRequest(req);
+      if (attempts.length > 0) {
+        req.capturedAssessmentAttempts = {
+          attempts,
+          saved: Promise.all(attempts.map((attempt) =>
+            insertAttempt(attempt).catch((error) => {
+              logger.error({ msg: "assessmentAttempt: could not record attempt", attemptId: attempt.attemptId, error: error.message });
+            })
+          )),
+        };
+      }
+    }
+  } catch (error) {
+    logger.error({ msg: "assessmentAttempt: capture failed", error: error.message });
+  }
+  next();
+};
+
+// What the LMS said about one attempt's content: "SUCCESS", its refusal
+// text, or the HTTP status when the call itself failed.
+const saveStatusFor = (statusCode, data, contentId) => {
+  if (statusCode !== 200) {
+    return `HTTP_${statusCode}`;
+  }
+  const result = data && data.result && data.result[contentId];
+  return result === undefined ? "UNKNOWN" : shorten(result);
+};
+
+/**
+ * Called from the proxy's response decorator. Records the save outcome on the
+ * captured rows; never throws and never delays the response.
+ */
+const recordSaveStatus = (req, statusCode, data) => {
+  const captured = req && req.capturedAssessmentAttempts;
+  // Only the first outcome counts (the decorator's catch can call this again).
+  if (!captured || captured.statusRecorded) {
+    return;
+  }
+  captured.statusRecorded = true;
+  // The same attempt can be saved again (device retry). A SUCCESS is never
+  // overwritten by a later failure, and a SUCCESS reopens a row the job gave
+  // up on, so it is checked (and repaired) again.
+  captured.saved
+    .then(() => Promise.all(captured.attempts.map((attempt) =>
+      pool.query(
+        `UPDATE ${TABLE}
+            SET save_status = CASE WHEN save_status = 'SUCCESS' THEN save_status ELSE $2 END,
+                status = CASE WHEN $2 = 'SUCCESS' AND status = 'failed' THEN 'pending' ELSE status END,
+                resend_count = CASE WHEN $2 = 'SUCCESS' AND status = 'failed' THEN 0 ELSE resend_count END
+          WHERE attempt_id = $1`,
+        [attempt.attemptId, saveStatusFor(statusCode, data, attempt.contentId)])
+    )))
+    .catch((error) => {
+      logger.error({ msg: "assessmentAttempt: could not record save status", error: error.message });
+    });
+};
+
+const toNumberOrNull = (value) => {
+  const number = Number.parseFloat(value);
+  return Number.isFinite(number) ? number : null;
+};
+
+/**
+ * Called from the proxy's response decorator for the learner's own score reads
+ * (course page, end screen). Marks their recorded attempts scored, so the
+ * nightly job only has to log in for attempts that are still missing.
+ */
+const recordScoresSeen = (req, statusCode, data) => {
+  const userId = req && req.session && req.session.userId;
+  if (!enabled || statusCode !== 200 || !userId || !req.params || req.params[0] !== STATE_READ_PATH) {
+    return;
+  }
+  const seen = [];
+  ((data && data.result && data.result.contentList) || []).forEach((content) => {
+    (Array.isArray(content && content.score) ? content.score : []).forEach((attempt) => {
+      if (attempt && isNonEmptyString(attempt.attemptId)) {
+        seen.push(attempt);
+      }
+    });
+  });
+  if (seen.length === 0) {
+    return;
+  }
+  pool.query(
+    `UPDATE ${TABLE} AS t
+        SET status = 'scored', score = s.score, max_score = s.max_score, last_error = NULL, checked_at = now()
+       FROM unnest($2::text[], $3::numeric[], $4::numeric[]) AS s(attempt_id, score, max_score)
+      WHERE t.attempt_id = s.attempt_id AND t.user_id = $1 AND t.status <> 'scored'`,
+    [userId, seen.map((a) => a.attemptId), seen.map((a) => toNumberOrNull(a.totalScore)), seen.map((a) => toNumberOrNull(a.totalMaxScore))]
+  ).catch((error) => {
+    logger.error({ msg: "assessmentAttempt: could not record seen scores", error: error.message });
+  });
+};
+
+// ---- Nightly reconcile -----------------------------------------------------
+
+const tokenUser = (token) => {
+  try {
+    return JSON.parse(Buffer.from(String(token).split(".")[1], "base64").toString()).sub;
+  } catch (error) {
+    return undefined;
+  }
+};
+
+// The LMS reads and writes progress only for the token's own user (the body's
+// userId is ignored), so the job must act as each learner. The trampoline
+// client issues a learner's token from their login name with no password, the
+// same login ssoHelper.createSession does through keycloak-connect. Done here
+// directly so Keycloak's reason is kept when it refuses (keycloak-connect
+// drops it and reports only "400:Bad Request").
+const learnerToken = async (group) => {
+  if (!group.loginId) {
+    throw new Error("no login id recorded for this learner");
+  }
+  let response;
+  try {
+    response = await axios({
+      method: "post",
+      timeout: HTTP_TIMEOUT_MS,
+      url: `${envHelper.PORTAL_AUTH_SERVER_URL}/realms/${envHelper.PORTAL_REALM}/protocol/openid-connect/token`,
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      data: new URLSearchParams({
+        grant_type: "password",
+        client_id: envHelper.PORTAL_TRAMPOLINE_CLIENT_ID,
+        client_secret: envHelper.PORTAL_TRAMPOLINE_SECRET || "",
+        username: group.loginId,
+        password: "",
+        scope: "openid",
+      }).toString(),
+    });
+  } catch (error) {
+    const reply = (error.response && error.response.data) || {};
+    const status = error.response ? `${error.response.status} ` : "";
+    throw new Error(`login refused: ${status}${reply.error || ""} ${reply.error_description || (error.response ? "" : error.message)}`.trim());
+  }
+  const token = response.data && response.data.access_token;
+  const sub = tokenUser(token);
+  // Never act on another account. Sunbird's sub is "f:<federation id>:<userId>".
+  if (typeof sub !== "string" || sub.split(":").pop() !== group.userId) {
+    throw new Error("token is not for this learner");
+  }
+  return token;
+};
+
+// Calls the LMS as the learner the token belongs to.
+const lmsClient = (token) => (method, path, body) => axios({
+  method,
+  timeout: HTTP_TIMEOUT_MS,
+  url: `${envHelper.api_base_url}/api/${path}`,
+  headers: {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${envHelper.PORTAL_API_AUTH_TOKEN || envHelper.sunbird_logged_default_token}`,
+    "x-authenticated-user-token": token,
+  },
+  data: body,
+});
+
+// Scores the LMS has recorded for one user/course/batch, keyed by attemptId.
+const readScores = async (callLms, group) => {
+  const response = await callLms("post", "course/v1/content/state/read", {
+    request: {
+      userId: group.userId,
+      courseId: group.courseId,
+      batchId: group.batchId,
+      contentIds: [...new Set(group.rows.map((row) => row.content_id))],
+      fields: ["progress", "score"],
+    },
+  });
+  const scores = new Map();
+  const contentList = (response.data && response.data.result && response.data.result.contentList) || [];
+  contentList.forEach((content) => {
+    (Array.isArray(content.score) ? content.score : []).forEach((attempt) => {
+      if (attempt && attempt.attemptId) {
+        scores.set(attempt.attemptId, attempt);
+      }
+    });
+  });
+  return scores;
+};
+
+// Sunbird's lastAccessTime format, "yyyy-MM-dd HH:mm:ss:SSSZ", in UTC.
+const formatSunbirdDate = (ms) => {
+  const date = new Date(ms);
+  const pad = (value, size = 2) => String(value).padStart(size, "0");
+  return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())} ` +
+    `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}:` +
+    `${pad(date.getUTCMilliseconds(), 3)}+0000`;
+};
+
+// Rebuilds a one-assessment state/update body from a stored row.
+const buildResendRequest = (row) => {
+  const attemptedAt = Number(row.assessment_ts) || Date.now();
+  return {
+    request: {
+      userId: row.user_id,
+      contents: [{
+        contentId: row.content_id,
+        batchId: row.batch_id,
+        courseId: row.course_id,
+        status: 2,
+        lastAccessTime: formatSunbirdDate(attemptedAt),
+      }],
+      assessments: [{
+        assessmentTs: attemptedAt,
+        batchId: row.batch_id,
+        courseId: row.course_id,
+        userId: row.user_id,
+        attemptId: row.attempt_id,
+        contentId: row.content_id,
+        events: row.events,
+      }],
+    },
+  };
+};
+
+const resend = async (callLms, row) => {
+  const response = await callLms("patch", STATE_UPDATE_PATH, buildResendRequest(row));
+  const result = response.data && response.data.result && response.data.result[row.content_id];
+  if (result !== "SUCCESS") {
+    throw new Error(`state/update answered ${result === undefined ? "UNKNOWN" : result}`);
+  }
+};
+
+const markScored = (row, attempt) => pool.query(
+  `UPDATE ${TABLE} SET status = 'scored', score = $2, max_score = $3, last_error = NULL, checked_at = now() WHERE id = $1`,
+  [row.id, toNumberOrNull(attempt.totalScore), toNumberOrNull(attempt.totalMaxScore)]
+);
+const markFailed = (row, error) => pool.query(
+  `UPDATE ${TABLE} SET status = 'failed', last_error = COALESCE($2, last_error), checked_at = now() WHERE id = $1`,
+  [row.id, error ? shorten(error) : null]
+);
+const markChecked = (row, error) => pool.query(
+  `UPDATE ${TABLE} SET last_error = $2, checked_at = now() WHERE id = $1`, [row.id, error ? shorten(error) : null]
+);
+const markResent = (row, error) => pool.query(
+  `UPDATE ${TABLE} SET resend_count = resend_count + 1, last_error = $2, checked_at = now() WHERE id = $1`,
+  [row.id, error ? shorten(error) : null]
+);
+
+const groupRows = (rows) => {
+  const groups = new Map();
+  rows.forEach((row) => {
+    const key = `${row.user_id}|${row.course_id}|${row.batch_id}`;
+    if (!groups.has(key)) {
+      groups.set(key, { userId: row.user_id, courseId: row.course_id, batchId: row.batch_id, loginId: null, rows: [] });
+    }
+    const group = groups.get(key);
+    group.loginId = group.loginId || row.login_id;
+    group.rows.push(row);
+  });
+  return [...groups.values()];
+};
+
+const runWithConcurrency = async (items, limit, worker) => {
+  let next = 0;
+  const lanes = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const item = items[next];
+      next += 1;
+      await worker(item);
+    }
+  });
+  await Promise.all(lanes);
+};
+
+// A re-send can only help when the first save went through (score lost on the
+// way), hit a server error, or was rejected for the learner's token (it
+// expired on the way; the job logs in fresh). A refusal ("BATCH NOT STARTED
+// OR BATCH CLOSED") or another 4xx would be refused again.
+const isWorthResending = (saveStatus) =>
+  !saveStatus || saveStatus === "SUCCESS" || saveStatus === "UNKNOWN" || /^HTTP_(5\d\d|401|403)$/.test(saveStatus);
+
+const processRow = async (callLms, row, scores, summary, resendEnabled) => {
+  const attempt = scores.get(row.attempt_id);
+  if (attempt) {
+    await markScored(row, attempt);
+    summary.scored += 1;
+  } else if (row.status === "failed") {
+    // Already gave up: only checked, in case a re-send is scored late.
+    await markChecked(row, row.last_error);
+  } else if (!isWorthResending(row.save_status)) {
+    await markFailed(row, `not re-sent, the save was refused: ${row.save_status}`);
+    summary.failed += 1;
+  } else if (row.resend_count >= MAX_RESENDS) {
+    await markFailed(row);
+    summary.failed += 1;
+  } else if (!resendEnabled) {
+    logger.info({ msg: "assessmentAttempt: would re-send (dry run)", attemptId: row.attempt_id, saveStatus: row.save_status });
+    await markChecked(row, null);
+    summary.wouldResend += 1;
+  } else {
+    let error = null;
+    try {
+      await resend(callLms, row);
+    } catch (resendError) {
+      error = resendError.message;
+    }
+    await markResent(row, error);
+    summary.resent += 1;
+  }
+};
+
+const isTooOld = (row) => Date.now() - new Date(row.created_at).getTime() > MAX_PENDING_DAYS * 24 * 3600 * 1000;
+
+const processGroup = async (group, summary, resendEnabled) => {
+  // Still no score after MAX_PENDING_DAYS: give up without another login.
+  const tooOld = group.rows.filter((row) => row.status === "pending" && isTooOld(row));
+  for (const row of tooOld) {
+    await markFailed(row, `no score after ${MAX_PENDING_DAYS} days`).catch(() => {});
+    summary.failed += 1;
+  }
+  group.rows = group.rows.filter((row) => !tooOld.includes(row));
+  if (group.rows.length === 0) {
+    return;
+  }
+  let callLms;
+  let scores;
+  try {
+    callLms = lmsClient(await learnerToken(group));
+    scores = await readScores(callLms, group);
+  } catch (error) {
+    summary.errors += group.rows.length;
+    logger.error({ msg: "assessmentAttempt: could not read the learner's scores", userId: group.userId, courseId: group.courseId, error: error.message });
+    // Without a login id the job can never act as this learner: stop retrying.
+    const mark = group.loginId ? markChecked : markFailed;
+    await Promise.all(group.rows.map((row) => mark(row, error.message).catch(() => {})));
+    return;
+  }
+  for (const row of group.rows) {
+    try {
+      summary.checked += 1;
+      await processRow(callLms, row, scores, summary, resendEnabled);
+    } catch (error) {
+      summary.errors += 1;
+      logger.error({ msg: "assessmentAttempt: could not process attempt", attemptId: row.attempt_id, error: error.message });
+    }
+  }
+};
+
+const runReconcile = async (resendEnabled) => {
+  const summary = { checked: 0, scored: 0, resent: 0, wouldResend: 0, failed: 0, errors: 0 };
+  let lastId = 0;
+  for (;;) {
+    const { rows } = await pool.query(
+      `SELECT id, attempt_id, user_id, login_id, course_id, batch_id, content_id, assessment_ts,
+              events, save_status, status, resend_count, last_error, created_at
+         FROM ${TABLE}
+        WHERE id > $1
+          AND created_at < now() - ($2 * interval '1 hour')
+          AND (status = 'pending'
+               OR (status = 'failed' AND resend_count >= $4 AND created_at > now() - ($5 * interval '1 day')))
+        ORDER BY id
+        LIMIT $3`,
+      [lastId, MIN_AGE_HOURS, PAGE_SIZE, MAX_RESENDS, RECHECK_FAILED_DAYS]
+    );
+    if (rows.length === 0) {
+      break;
+    }
+    lastId = rows[rows.length - 1].id;
+    await runWithConcurrency(groupRows(rows), CONCURRENCY,
+      (group) => processGroup(group, summary, resendEnabled));
+  }
+  return summary;
+};
+
+/**
+ * Checks every pending attempt for a score and re-sends the missing ones.
+ * Only one portal instance runs it at a time (Postgres advisory lock held on
+ * one dedicated connection).
+ */
+const reconcile = async ({ resendEnabled = RESEND_ENABLED } = {}) => {
+  if (!enabled && !(await ensureTable())) {
+    return null;
+  }
+  let client;
+  let locked = false;
+  try {
+    client = await connectClient();
+    const { rows } = await client.query("SELECT pg_try_advisory_lock($1) AS locked", [RECONCILE_LOCK_ID]);
+    locked = Boolean(rows[0] && rows[0].locked);
+    if (!locked) {
+      logger.info({ msg: "assessmentAttempt: reconcile already running on another instance, skipping" });
+      return null;
+    }
+    const summary = await runReconcile(resendEnabled);
+    // Whole-table counts, so attempts left without a score are visible in
+    // the logs every night, not lost silently.
+    const { rows: totals } = await pool.query(`SELECT status, count(*)::int AS n FROM ${TABLE} GROUP BY status`);
+    summary.table = Object.fromEntries(totals.map((row) => [row.status, row.n]));
+    logger.info({ msg: "assessmentAttempt: reconcile finished", resendEnabled, ...summary });
+    return summary;
+  } catch (error) {
+    logger.error({ msg: "assessmentAttempt: reconcile failed", error: error.message });
+    return null;
+  } finally {
+    if (client) {
+      if (locked) {
+        await client.query("SELECT pg_advisory_unlock($1)", [RECONCILE_LOCK_ID]).catch(() => {});
+      }
+      client.release();
+    }
+  }
+};
+
+/**
+ * Creates the table and schedules the nightly job. Called once at startup.
+ * The job is scheduled even if setup failed: it (and capture) retry setup.
+ */
+const init = async () => {
+  await ensureTable();
+  const schedule = cron.validate(envHelper.ASSESSMENT_RECONCILE_CRON || "")
+    ? envHelper.ASSESSMENT_RECONCILE_CRON
+    : DEFAULT_CRON;
+  cron.schedule(schedule, () => { void reconcile(); }, { timezone: CRON_TIMEZONE });
+  logger.info({ msg: `assessmentAttempt: recording attempts, reconcile scheduled at "${schedule}" ${CRON_TIMEZONE}` });
+};
+
+module.exports = {
+  init,
+  ensureTable,
+  captureAttempt,
+  recordSaveStatus,
+  recordScoresSeen,
+  reconcile,
+  // exposed for tests
+  buildResendRequest,
+  MAX_ROWS,
+  MAX_RESENDS,
+};

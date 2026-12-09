@@ -368,6 +368,8 @@ pool.query("SELECT NOW()", (err, res) => {
     isPostgresqlConnected = true;
   }
 });
+// Assessment attempt copies + nightly score reconcile. Never blocks startup.
+void require('./helpers/assessmentAttemptHelper.js').init();
 async function runApp() {
   await loadTokenPublicKeys(path.join(__dirname, kidTokenPublicKeyBasePath));
   app.all('*', (req, res) => res.redirect('/')) // redirect to home if nothing found
