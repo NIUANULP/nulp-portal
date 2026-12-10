@@ -114,7 +114,9 @@ const ensureTable = async () => {
         await client.query(sql);
       }
     } finally {
-      await client.query("SELECT pg_advisory_unlock($1)", [SETUP_LOCK_ID]);
+      // Closing the connection frees the lock anyway; a failed unlock must not
+      // turn recording off after the table was created.
+      await client.query("SELECT pg_advisory_unlock($1)", [SETUP_LOCK_ID]).catch(() => {});
     }
     enabled = true;
   } catch (error) {
@@ -214,7 +216,8 @@ const insertAttempt = async (attempt) => {
   const newId = rows[0] && Number(rows[0].id);
   // Cap: every insert pushes out whatever falls more than MAX_ROWS ids back.
   if (newId > MAX_ROWS) {
-    await pool.query(`DELETE FROM ${TABLE} WHERE id <= $1`, [newId - MAX_ROWS]);
+    // Never a pending row: it may still need the nightly job.
+    await pool.query(`DELETE FROM ${TABLE} WHERE id <= $1 AND status <> 'pending'`, [newId - MAX_ROWS]);
   }
 };
 
@@ -344,6 +347,31 @@ const tokenUser = (token) => {
 // same login ssoHelper.createSession does through keycloak-connect. Done here
 // directly so Keycloak's reason is kept when it refuses (keycloak-connect
 // drops it and reports only "400:Bad Request").
+const keycloakUrl = (endpoint) =>
+  `${envHelper.PORTAL_AUTH_SERVER_URL}/realms/${envHelper.PORTAL_REALM}/protocol/openid-connect/${endpoint}`;
+
+// Ends the Keycloak session the job opened, so nightly logins don't pile up
+// as open sessions on learners' accounts.
+const logoutLearner = (session) => {
+  if (!session || !session.refreshToken) {
+    return Promise.resolve();
+  }
+  return axios({
+    method: "post",
+    timeout: HTTP_TIMEOUT_MS,
+    url: keycloakUrl("logout"),
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    data: new URLSearchParams({
+      client_id: envHelper.PORTAL_TRAMPOLINE_CLIENT_ID,
+      client_secret: envHelper.PORTAL_TRAMPOLINE_SECRET || "",
+      refresh_token: session.refreshToken,
+    }).toString(),
+  }).catch((error) => {
+    logger.error({ msg: "assessmentAttempt: could not log out the learner's session", error: error.message });
+  });
+};
+
+// Returns { token, refreshToken }; the caller logs the session out.
 const learnerToken = async (group) => {
   if (!group.loginId) {
     throw new Error("no login id recorded for this learner");
@@ -353,7 +381,7 @@ const learnerToken = async (group) => {
     response = await axios({
       method: "post",
       timeout: HTTP_TIMEOUT_MS,
-      url: `${envHelper.PORTAL_AUTH_SERVER_URL}/realms/${envHelper.PORTAL_REALM}/protocol/openid-connect/token`,
+      url: keycloakUrl("token"),
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       data: new URLSearchParams({
         grant_type: "password",
@@ -369,13 +397,17 @@ const learnerToken = async (group) => {
     const status = error.response ? `${error.response.status} ` : "";
     throw new Error(`login refused: ${status}${reply.error || ""} ${reply.error_description || (error.response ? "" : error.message)}`.trim());
   }
-  const token = response.data && response.data.access_token;
-  const sub = tokenUser(token);
+  const session = {
+    token: response.data && response.data.access_token,
+    refreshToken: response.data && response.data.refresh_token,
+  };
+  const sub = tokenUser(session.token);
   // Never act on another account. Sunbird's sub is "f:<federation id>:<userId>".
   if (typeof sub !== "string" || sub.split(":").pop() !== group.userId) {
+    await logoutLearner(session);
     throw new Error("token is not for this learner");
   }
-  return token;
+  return session;
 };
 
 // Calls the LMS as the learner the token belongs to.
@@ -554,18 +586,30 @@ const processRow = async (callLms, row, scores, summary, resendEnabled) => {
 };
 
 const processGroup = async (group, summary, resendEnabled, timeUp = () => false) => {
+  let session = null;
+  try {
+    await processGroupAs(group, summary, resendEnabled, timeUp, (opened) => { session = opened; });
+  } finally {
+    await logoutLearner(session);
+  }
+};
+
+const processGroupAs = async (group, summary, resendEnabled, timeUp, onSession) => {
   let callLms;
   let scores;
   try {
-    callLms = lmsClient(await learnerToken(group));
+    const session = await learnerToken(group);
+    onSession(session);
+    callLms = lmsClient(session.token);
     scores = await readScores(callLms, group);
   } catch (error) {
-    summary.errors += group.rows.length;
     logger.error({ msg: "assessmentAttempt: could not read the learner's scores", userId: group.userId, courseId: group.courseId, error: error.message });
     // Tried again next night, unless the job can never act as this learner
     // (no login id) or the attempt is already past MAX_PENDING_DAYS.
     await Promise.all(group.rows.map((row) => {
+      // Each row is counted once: an error (tried again) or failed (given up).
       if (group.loginId && !isTooOld(row)) {
+        summary.errors += 1;
         return markChecked(row, error.message).catch(() => {});
       }
       summary.failed += 1;

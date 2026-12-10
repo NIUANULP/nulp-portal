@@ -38,7 +38,10 @@ const makeLms = ({ scores = [], update = 'SUCCESS', login } = {}) => sinon.stub(
       return login(config);
     }
     const username = new URLSearchParams(config.data).get('username');
-    return Promise.resolve({ data: { access_token: jwt(`f:fed-id:${username.replace('login', 'user')}`) } });
+    return Promise.resolve({ data: { access_token: jwt(`f:fed-id:${username.replace('login', 'user')}`), refresh_token: `refresh-${username}` } });
+  }
+  if (config.url.includes('openid-connect/logout')) {
+    return Promise.resolve({ data: {} });
   }
   if (config.url.endsWith('content/state/read')) {
     return Promise.resolve({ data: { result: { contentList: [{ contentId: 'do_1', score: scores }] } } });
@@ -95,6 +98,17 @@ describe('assessmentAttemptHelper', () => {
   afterEach(() => mock.stopAll());
 
   describe('ensureTable', () => {
+    it('keeps recording on when only the unlock fails after setup', async () => {
+      const pool = makePool();
+      pool.client.query.callsFake((sql) => (sql.includes('pg_advisory_unlock')
+        ? Promise.reject(new Error('connection reset'))
+        : Promise.resolve({ rows: [] })));
+      const helper = await loadHelper(pool);
+      helper.captureAttempt(stateUpdateReq([assessment()]), {}, sinon.stub());
+      await flush();
+      expect(sqlCalls(pool.query, 'INSERT INTO')).to.have.length(1);
+    });
+
     it('creates the table under an advisory lock and releases the client', async () => {
       const pool = makePool();
       await loadHelper(pool);
@@ -192,6 +206,7 @@ describe('assessmentAttemptHelper', () => {
       const deletes = sqlCalls(pool.query, 'DELETE');
       expect(deletes).to.have.length(1);
       expect(deletes[0].args[1]).to.deep.equal([100005 - helper.MAX_ROWS]);
+      expect(deletes[0].args[0]).to.include("status <> 'pending'"); // never a row the job still needs
     });
 
     it('does not record an oversized attempt', async () => {
@@ -594,9 +609,27 @@ describe('assessmentAttemptHelper', () => {
 
     it('fails attempts recorded without a login id, without logging in', async () => {
       const lms = makeLms();
-      const { pool } = await runWith([pendingRow({ login_id: null })], lms, { resendEnabled: true });
+      const { pool, summary } = await runWith([pendingRow({ login_id: null })], lms, { resendEnabled: true });
       expect(lms.called).to.equal(false);
       expect(sqlCalls(pool.query, "SET status = 'failed'")).to.have.length(1);
+      expect([summary.failed, summary.errors]).to.deep.equal([1, 0]); // counted once
+    });
+
+    it("logs the learner's Keycloak session out after their attempts", async () => {
+      const lms = makeLms();
+      await runWith([pendingRow()], lms, { resendEnabled: true });
+      const logout = lmsCalls(lms, 'openid-connect/logout');
+      expect(logout).to.have.length(1);
+      const form = new URLSearchParams(logout[0].args[0].data);
+      expect([form.get('client_id'), form.get('refresh_token')]).to.deep.equal(['trampoline', 'refresh-login-1']);
+    });
+
+    it('logs out a session that turned out to be for someone else', async () => {
+      const lms = makeLms({ login: () => Promise.resolve({ data: { access_token: jwt('f:fed-id:user-9'), refresh_token: 'r9' } }) });
+      await runWith([pendingRow()], lms);
+      const logout = lmsCalls(lms, 'openid-connect/logout');
+      expect(logout).to.have.length(1);
+      expect(new URLSearchParams(logout[0].args[0].data).get('refresh_token')).to.equal('r9');
     });
 
     it('makes one state/read call per user, course and batch', async () => {
