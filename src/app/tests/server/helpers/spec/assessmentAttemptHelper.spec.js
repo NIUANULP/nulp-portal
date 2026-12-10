@@ -9,7 +9,8 @@ const STATE_UPDATE = 'course/v1/content/state/update';
 // pool.query answers by matching the SQL text, so each test only describes
 // the queries it cares about.
 const makePool = (answers = {}) => {
-  const client = { query: sinon.stub(), release: sinon.stub(), on: sinon.stub() };
+  // The lock client (outside the pool): connect / query / end.
+  const client = { query: sinon.stub(), connect: sinon.stub().resolves(), end: sinon.stub().resolves(), on: sinon.stub() };
   client.query.callsFake((sql) => {
     if (sql.includes('pg_try_advisory_lock')) {
       return Promise.resolve({ rows: [{ locked: answers.locked !== false }] });
@@ -24,7 +25,7 @@ const makePool = (answers = {}) => {
     }
     return Promise.resolve({ rows: [] });
   });
-  return { query, connect: sinon.stub().resolves(client), client };
+  return { query, connect: client.connect, client };
 };
 
 const jwt = (sub) => `x.${Buffer.from(JSON.stringify({ sub })).toString('base64')}.y`;
@@ -46,7 +47,7 @@ const makeLms = ({ scores = [], update = 'SUCCESS', login } = {}) => sinon.stub(
 });
 
 const loadHelper = async (pool, axios = makeLms()) => {
-  mock('../../../../helpers/postgresqlConfig.js', { attemptPool: pool });
+  mock('../../../../helpers/postgresqlConfig.js', { attemptPool: pool, newLockClient: () => pool.client });
   mock('../../../../helpers/environmentVariablesHelper.js', {
     api_base_url: 'https://dev.example', PORTAL_API_AUTH_TOKEN: 'api-key',
     PORTAL_AUTH_SERVER_URL: 'https://dev.example/auth', PORTAL_REALM: 'sunbird',
@@ -101,7 +102,7 @@ describe('assessmentAttemptHelper', () => {
       expect(sql[0]).to.include('pg_advisory_lock');
       expect(sql.some((text) => text.includes('CREATE TABLE IF NOT EXISTS assessment_attempts'))).to.equal(true);
       expect(sql[sql.length - 1]).to.include('pg_advisory_unlock');
-      expect(pool.client.release.calledOnce).to.equal(true);
+      expect(pool.client.end.calledOnce).to.equal(true);
     });
 
     it('turns capture off when the table cannot be created', async () => {
@@ -155,6 +156,15 @@ describe('assessmentAttemptHelper', () => {
       helper.captureAttempt(stateUpdateReq([assessment({ userId: 'someone-else' })]), {}, sinon.stub());
       helper.captureAttempt(Object.assign(stateUpdateReq([assessment()]), { session: undefined }), {}, sinon.stub());
       expect(pool.query.called).to.equal(false);
+    });
+
+    it('records at most 20 assessments from one request', async () => {
+      const pool = makePool();
+      const helper = await loadHelper(pool);
+      const many = Array.from({ length: 50 }, (_, i) => assessment({ attemptId: `attempt-${i}` }));
+      helper.captureAttempt(stateUpdateReq(many), {}, sinon.stub());
+      await flush();
+      expect(sqlCalls(pool.query, 'INSERT INTO')).to.have.length(20);
     });
 
     it('stores an out-of-range attempt time as null instead of losing the attempt', async () => {
@@ -321,6 +331,7 @@ describe('assessmentAttemptHelper', () => {
       const updates = sqlCalls(pool.query, "SET status = 'scored'");
       expect(updates).to.have.length(1);
       expect(updates[0].args[0]).to.include('t.user_id = $1');
+      expect(updates[0].args[0]).to.include("events = '[]'::jsonb");
       expect(updates[0].args[1]).to.deep.equal(['user-1', ['a1', 'a2'], [8, 3], [10, 5]]);
     });
 
@@ -360,7 +371,7 @@ describe('assessmentAttemptHelper', () => {
       const helper = await loadHelper(pool);
       expect(await helper.reconcile()).to.equal(null);
       expect(sqlCalls(pool.query, 'SELECT id')).to.have.length(0);
-      expect(pool.client.release.called).to.equal(true);
+      expect(pool.client.end.called).to.equal(true);
     });
 
     it('selects only pending rows, without their answers', async () => {
@@ -405,11 +416,53 @@ describe('assessmentAttemptHelper', () => {
       expect(summary.stoppedEarly).to.equal(false);
     });
 
-    it('marks an attempt scored when the LMS has its score', async () => {
+    it('marks an attempt scored when the LMS has its score, and clears its answers', async () => {
       const { pool, summary } = await runWith([pendingRow()],
         makeLms({ scores: [{ attemptId: 'attempt-1', totalScore: 8, totalMaxScore: 10 }] }));
       expect(summary.scored).to.equal(1);
-      expect(sqlCalls(pool.query, "status = 'scored'")[0].args[1]).to.deep.equal(['7', 8, 10]);
+      const update = sqlCalls(pool.query, "status = 'scored'")[0];
+      expect(update.args[1]).to.deep.equal(['7', 8, 10]);
+      expect(update.args[0]).to.include("events = '[]'::jsonb");
+    });
+
+    it('stops within a group when the run is out of time', async () => {
+      let now = 1000;
+      const clock = sinon.stub(Date, 'now').callsFake(() => now);
+      try {
+        const lms = makeLms({ login: (config) => { now += 10; return makeLms()(config); } });
+        const { summary } = await runWith([
+          pendingRow(),
+          pendingRow({ id: '8', attempt_id: 'attempt-2', content_id: 'do_2' }),
+        ], lms, { maxRunMs: 5 });
+        expect(summary.checked).to.equal(0); // time ran out during the login, before the first attempt
+        expect(summary.stoppedEarly).to.equal(true);
+      } finally {
+        clock.restore();
+      }
+    });
+
+    it('builds the re-send body from the stored attempt', () => {
+      return loadHelper(makePool()).then((helper) => {
+        const body = helper.buildResendRequest({ ...pendingRow(), events: [{ eid: 'ASSESS' }] });
+        expect(body.request.contents[0]).to.include({ contentId: 'do_1', batchId: 'batch-1', courseId: 'course-1', status: 2 });
+        expect(body.request.contents[0].lastAccessTime).to.match(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}:\d{3}\+0000$/);
+        expect(body.request.assessments[0]).to.deep.include({ attemptId: 'attempt-1', userId: 'user-1', assessmentTs: 1764567890123, events: [{ eid: 'ASSESS' }] });
+        const created = '2026-12-01T10:00:00.000Z';
+        const noTs = helper.buildResendRequest({ ...pendingRow({ assessment_ts: null, created_at: created }), events: [] });
+        expect(noTs.request.assessments[0].assessmentTs).to.equal(Date.parse(created));
+      });
+    });
+
+    it('still counts a re-send when recording it fails once', async () => {
+      let failOnce = true;
+      const pool = makePool({ query: {
+        'SELECT id': selectOnce([pendingRow()]),
+        'SELECT events': { rows: [{ events: [] }] },
+        'resend_count = resend_count + 1': () => (failOnce ? (failOnce = false, Promise.reject(new Error('timeout'))) : Promise.resolve({ rows: [] })),
+      } });
+      const helper = await loadHelper(pool);
+      await helper.reconcile({ resendEnabled: true });
+      expect(sqlCalls(pool.query, 'resend_count = resend_count + 1')).to.have.length(2);
     });
 
     it('logs in as the learner, with no password, and reads with their token', async () => {
@@ -517,6 +570,7 @@ describe('assessmentAttemptHelper', () => {
       const { pool, summary } = await runWith([pendingRow({ resend_count: 2 })], lms, { resendEnabled: true });
       expect(summary.failed).to.equal(1);
       expect(sqlCalls(pool.query, "SET status = 'failed'")).to.have.length(1);
+      expect(sqlCalls(pool.query, "SET status = 'failed'")[0].args[1][1]).to.equal('no score after 2 re-sends');
       expect(lmsCalls(lms, STATE_UPDATE)).to.have.length(0);
     });
 
@@ -558,13 +612,13 @@ describe('assessmentAttemptHelper', () => {
       expect(firstUser.args[0].data.request.contentIds).to.deep.equal(['do_1', 'do_2']);
     });
 
-    it('releases the lock and the client when the run throws', async () => {
+    it('releases the lock and closes its connection when the run throws', async () => {
       const pool = makePool({ query: { 'SELECT id': () => Promise.reject(new Error('db down')) } });
       const helper = await loadHelper(pool);
       expect(await helper.reconcile()).to.equal(null);
       const lockClientSql = pool.client.query.getCalls().map((call) => call.args[0]);
       expect(lockClientSql[lockClientSql.length - 1]).to.include('pg_advisory_unlock');
-      expect(pool.client.release.callCount).to.equal(2); // ensureTable + reconcile
+      expect(pool.client.end.callCount).to.equal(2); // ensureTable + reconcile
     });
   });
 });

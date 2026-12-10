@@ -10,14 +10,15 @@
  * request runs it through the normal scoring pipeline again; the LMS stores
  * scores by attemptId, so a re-send replaces the attempt, never duplicates it.
  *
- * Rows live in the NULP Postgres (elite_system_db_*), capped at MAX_ROWS: each
- * new row pushes out the oldest.
+ * Rows live in the NULP Postgres (elite_system_db_*), capped at about MAX_ROWS
+ * (by id, so retried saves that don't add a row also count): each new row
+ * pushes out the oldest. Answers are cleared once a score is seen.
  */
 const axios = require("axios");
 const cron = require("node-cron");
 const { logger } = require("@project-sunbird/logger");
 const envHelper = require("./environmentVariablesHelper.js");
-const { attemptPool: pool } = require("./postgresqlConfig.js");
+const { attemptPool: pool, newLockClient } = require("./postgresqlConfig.js");
 
 const TABLE = "assessment_attempts";
 const MAX_ROWS = 100000;
@@ -42,7 +43,8 @@ const MAX_RUN_MINUTES = 60;
 const RECHECK_AFTER_HOURS = 20;
 // Capture limits, so one account can't fill the table or push others out.
 const MAX_EVENTS = 1000;
-const MAX_EVENTS_CHARS = 1024 * 1024;
+const MAX_EVENTS_CHARS = 256 * 1024; // real attempts are ~20-60 KB
+const MAX_ATTEMPTS_PER_REQUEST = 20;
 const MAX_ATTEMPTS_PER_USER_HOUR = 30;
 // A hung Keycloak or LMS call must not stall the run (and its lock) for good.
 const HTTP_TIMEOUT_MS = 15000;
@@ -88,20 +90,23 @@ const SETUP_RETRY_MS = 5 * 60 * 1000;
 const isNonEmptyString = (value) => typeof value === "string" && value.length > 0;
 const shorten = (text) => String(text).slice(0, 500);
 
-// A connection held across awaits (setup lock, nightly-job lock) is outside
-// the pool's error handling; a dropped connection would otherwise be an
-// unhandled 'error' that exits the portal.
-const connectClient = async () => {
-  const client = await pool.connect();
+// Locks are held on their own connection, outside the pool, so the nightly
+// job never takes a pooled connection for an hour, and ending the connection
+// always frees the lock. The error listener keeps a dropped connection from
+// being an unhandled 'error' that exits the portal.
+const connectLockClient = async () => {
+  const client = newLockClient();
   client.on("error", (error) => logger.error({ msg: "assessmentAttempt: database connection error", error: error.message }));
+  await client.connect();
   return client;
 };
+const closeLockClient = (client) => client.end().catch(() => {});
 
 const ensureTable = async () => {
   lastSetupTry = Date.now();
   let client;
   try {
-    client = await connectClient();
+    client = await connectLockClient();
     await client.query("SELECT pg_advisory_lock($1)", [SETUP_LOCK_ID]);
     try {
       await client.query(CREATE_TABLE_SQL);
@@ -117,7 +122,7 @@ const ensureTable = async () => {
     logger.error({ msg: `assessmentAttempt: could not create ${TABLE}, capture and reconcile are off`, error: error.message });
   } finally {
     if (client) {
-      client.release();
+      await closeLockClient(client);
     }
   }
   return enabled;
@@ -145,7 +150,8 @@ const attemptsFromRequest = (req) => {
   if (!isNonEmptyString(userId) || sessionUserId !== userId) {
     return [];
   }
-  return assessments
+  // A real save carries one assessment; a flood in one body is cut off.
+  return assessments.slice(0, MAX_ATTEMPTS_PER_REQUEST)
     .filter((assessment) =>
       assessment &&
       isNonEmptyString(assessment.attemptId) &&
@@ -185,7 +191,8 @@ const insertAttempt = async (attempt) => {
     return;
   }
   // The INSERT is skipped (no row returned) once this learner has recorded
-  // MAX_ATTEMPTS_PER_USER_HOUR attempts in the last hour, so one account
+  // about MAX_ATTEMPTS_PER_USER_HOUR attempts in the last hour (check-then-
+  // insert, so parallel saves can go slightly over), so one account
   // can't push everyone else's attempts out of the cap.
   const { rows } = await pool.query(
     `INSERT INTO ${TABLE}
@@ -311,7 +318,8 @@ const recordScoresSeen = (req, statusCode, data) => {
   }
   pool.query(
     `UPDATE ${TABLE} AS t
-        SET status = 'scored', score = s.score, max_score = s.max_score, last_error = NULL, checked_at = now()
+        SET status = 'scored', score = s.score, max_score = s.max_score, last_error = NULL, checked_at = now(),
+            events = '[]'::jsonb
        FROM unnest($2::text[], $3::numeric[], $4::numeric[]) AS s(attempt_id, score, max_score)
       WHERE t.attempt_id = s.attempt_id AND t.user_id = $1 AND t.status <> 'scored'`,
     [userId, seen.map((a) => a.attemptId), seen.map((a) => toNumberOrNull(a.totalScore)), seen.map((a) => toNumberOrNull(a.totalMaxScore))]
@@ -417,7 +425,8 @@ const formatSunbirdDate = (ms) => {
 
 // Rebuilds a one-assessment state/update body from a stored row.
 const buildResendRequest = (row) => {
-  const attemptedAt = Number(row.assessment_ts) || Date.now();
+  // Never "now": an old attempt must not look like the learner's latest one.
+  const attemptedAt = Number(row.assessment_ts) || new Date(row.created_at).getTime() || Date.now();
   return {
     request: {
       userId: row.user_id,
@@ -425,6 +434,7 @@ const buildResendRequest = (row) => {
         contentId: row.content_id,
         batchId: row.batch_id,
         courseId: row.course_id,
+        // Both players send assessments only with status 2 (content finished).
         status: 2,
         lastAccessTime: formatSunbirdDate(attemptedAt),
       }],
@@ -455,7 +465,8 @@ const resend = async (callLms, row) => {
 };
 
 const markScored = (row, attempt) => pool.query(
-  `UPDATE ${TABLE} SET status = 'scored', score = $2, max_score = $3, last_error = NULL, checked_at = now() WHERE id = $1`,
+  // Answers are no longer needed once scored, so they are cleared to keep the table small.
+  `UPDATE ${TABLE} SET status = 'scored', score = $2, max_score = $3, last_error = NULL, checked_at = now(), events = '[]'::jsonb WHERE id = $1`,
   [row.id, toNumberOrNull(attempt.totalScore), toNumberOrNull(attempt.totalMaxScore)]
 );
 const markFailed = (row, error) => pool.query(
@@ -518,7 +529,7 @@ const processRow = async (callLms, row, scores, summary, resendEnabled) => {
     await markFailed(row, `not re-sent, the save was refused: ${row.save_status}`);
     summary.failed += 1;
   } else if (row.resend_count >= MAX_RESENDS) {
-    await markFailed(row);
+    await markFailed(row, `no score after ${MAX_RESENDS} re-sends`);
     summary.failed += 1;
   } else if (!resendEnabled && isTooOld(row)) {
     await markFailed(row, `no score after ${MAX_PENDING_DAYS} days`);
@@ -536,12 +547,13 @@ const processRow = async (callLms, row, scores, summary, resendEnabled) => {
     } catch (resendError) {
       error = resendError.message;
     }
-    await markResent(row, error);
+    // Must be counted, or the attempt would be re-sent every night without limit.
+    await markResent(row, error).catch(() => markResent(row, error));
     summary.resent += 1;
   }
 };
 
-const processGroup = async (group, summary, resendEnabled) => {
+const processGroup = async (group, summary, resendEnabled, timeUp = () => false) => {
   let callLms;
   let scores;
   try {
@@ -563,6 +575,10 @@ const processGroup = async (group, summary, resendEnabled) => {
     return;
   }
   for (const row of group.rows) {
+    // Left pending for the next night when the run is out of time.
+    if (timeUp()) {
+      break;
+    }
     try {
       summary.checked += 1;
       await processRow(callLms, row, scores, summary, resendEnabled);
@@ -603,7 +619,7 @@ const runReconcile = async (resendEnabled, maxRunMs) => {
     lastId = rows[rows.length - 1].id;
     await runWithConcurrency(groupRows(rows), CONCURRENCY, async (group) => {
       if (!timeUp()) {
-        await processGroup(group, summary, resendEnabled);
+        await processGroup(group, summary, resendEnabled, timeUp);
       }
     });
   }
@@ -622,7 +638,7 @@ const reconcile = async ({ resendEnabled = RESEND_ENABLED, maxRunMs = MAX_RUN_MI
   let client;
   let locked = false;
   try {
-    client = await connectClient();
+    client = await connectLockClient();
     const { rows } = await client.query("SELECT pg_try_advisory_lock($1) AS locked", [RECONCILE_LOCK_ID]);
     locked = Boolean(rows[0] && rows[0].locked);
     if (!locked) {
@@ -644,7 +660,7 @@ const reconcile = async ({ resendEnabled = RESEND_ENABLED, maxRunMs = MAX_RUN_MI
       if (locked) {
         await client.query("SELECT pg_advisory_unlock($1)", [RECONCILE_LOCK_ID]).catch(() => {});
       }
-      client.release();
+      await closeLockClient(client);
     }
   }
 };
@@ -672,5 +688,4 @@ module.exports = {
   // exposed for tests
   buildResendRequest,
   MAX_ROWS,
-  MAX_RESENDS,
 };
