@@ -552,11 +552,14 @@ const isWorthResending = (saveStatus) =>
 
 const isTooOld = (row) => Date.now() - new Date(row.created_at).getTime() > MAX_PENDING_DAYS * 24 * 3600 * 1000;
 
-const processRow = async (callLms, row, scores, summary, resendEnabled) => {
+const processRow = async (callLms, row, scores, summary, { resendEnabled, checkOnly }) => {
   const attempt = scores.get(row.attempt_id);
   if (attempt) {
     await markScored(row, attempt);
     summary.scored += 1;
+  } else if (checkOnly) {
+    // Check only: a row without a score is left exactly as it was.
+    summary.notScored += 1;
   } else if (!isWorthResending(row.save_status)) {
     await markFailed(row, `not re-sent, the save was refused: ${row.save_status}`);
     summary.failed += 1;
@@ -585,16 +588,16 @@ const processRow = async (callLms, row, scores, summary, resendEnabled) => {
   }
 };
 
-const processGroup = async (group, summary, resendEnabled, timeUp = () => false) => {
+const processGroup = async (group, summary, options, timeUp = () => false) => {
   let session = null;
   try {
-    await processGroupAs(group, summary, resendEnabled, timeUp, (opened) => { session = opened; });
+    await processGroupAs(group, summary, options, timeUp, (opened) => { session = opened; });
   } finally {
     await logoutLearner(session);
   }
 };
 
-const processGroupAs = async (group, summary, resendEnabled, timeUp, onSession) => {
+const processGroupAs = async (group, summary, options, timeUp, onSession) => {
   let callLms;
   let scores;
   try {
@@ -604,6 +607,10 @@ const processGroupAs = async (group, summary, resendEnabled, timeUp, onSession) 
     scores = await readScores(callLms, group);
   } catch (error) {
     logger.error({ msg: "assessmentAttempt: could not read the learner's scores", userId: group.userId, courseId: group.courseId, error: error.message });
+    if (options.checkOnly) {
+      summary.errors += group.rows.length;
+      return;
+    }
     // Tried again next night, unless the job can never act as this learner
     // (no login id) or the attempt is already past MAX_PENDING_DAYS.
     await Promise.all(group.rows.map((row) => {
@@ -625,7 +632,7 @@ const processGroupAs = async (group, summary, resendEnabled, timeUp, onSession) 
     }
     try {
       summary.checked += 1;
-      await processRow(callLms, row, scores, summary, resendEnabled);
+      await processRow(callLms, row, scores, summary, options);
     } catch (error) {
       summary.errors += 1;
       logger.error({ msg: "assessmentAttempt: could not process attempt", attemptId: row.attempt_id, error: error.message });
@@ -633,8 +640,11 @@ const processGroupAs = async (group, summary, resendEnabled, timeUp, onSession) 
   }
 };
 
-const runReconcile = async (resendEnabled, maxRunMs) => {
-  const summary = { checked: 0, scored: 0, resent: 0, wouldResend: 0, failed: 0, errors: 0, stoppedEarly: false };
+const runReconcile = async (options, maxRunMs) => {
+  const summary = { checked: 0, scored: 0, resent: 0, wouldResend: 0, notScored: 0, failed: 0, errors: 0, stoppedEarly: false };
+  // An admin's manual run takes every pending row: no minimum age, no re-check wait.
+  const minAgeHours = options.manual ? 0 : MIN_AGE_HOURS;
+  const recheckAfterHours = options.manual ? 0 : RECHECK_AFTER_HOURS;
   const startedAt = Date.now();
   // Oldest first; whatever is left when time is up is picked up the next night.
   const timeUp = () => {
@@ -655,7 +665,7 @@ const runReconcile = async (resendEnabled, maxRunMs) => {
           AND (checked_at IS NULL OR checked_at < now() - ($4 * interval '1 hour'))
         ORDER BY id
         LIMIT $3`,
-      [lastId, MIN_AGE_HOURS, PAGE_SIZE, RECHECK_AFTER_HOURS]
+      [lastId, minAgeHours, PAGE_SIZE, recheckAfterHours]
     );
     if (rows.length === 0) {
       break;
@@ -663,49 +673,118 @@ const runReconcile = async (resendEnabled, maxRunMs) => {
     lastId = rows[rows.length - 1].id;
     await runWithConcurrency(groupRows(rows), CONCURRENCY, async (group) => {
       if (!timeUp()) {
-        await processGroup(group, summary, resendEnabled, timeUp);
+        await processGroup(group, summary, options, timeUp);
       }
     });
   }
   return summary;
 };
 
-/**
- * Checks every pending attempt for a score and re-sends the missing ones.
- * Only one portal instance runs it at a time (Postgres advisory lock held on
- * one dedicated connection).
- */
-const reconcile = async ({ resendEnabled = RESEND_ENABLED, maxRunMs = MAX_RUN_MINUTES * 60 * 1000 } = {}) => {
-  if (!enabled && !(await ensureTable())) {
-    return null;
-  }
-  let client;
-  let locked = false;
+const runLocked = async (client, options, maxRunMs) => {
   try {
-    client = await connectLockClient();
-    const { rows } = await client.query("SELECT pg_try_advisory_lock($1) AS locked", [RECONCILE_LOCK_ID]);
-    locked = Boolean(rows[0] && rows[0].locked);
-    if (!locked) {
-      logger.info({ msg: "assessmentAttempt: reconcile already running on another instance, skipping" });
-      return null;
-    }
-    const summary = await runReconcile(resendEnabled, maxRunMs);
+    const summary = await runReconcile(options, maxRunMs);
     // Whole-table counts, so attempts left without a score are visible in
     // the logs every night, not lost silently.
     const { rows: totals } = await pool.query(`SELECT status, count(*)::int AS n FROM ${TABLE} GROUP BY status`);
     summary.table = Object.fromEntries(totals.map((row) => [row.status, row.n]));
-    logger.info({ msg: "assessmentAttempt: reconcile finished", resendEnabled, ...summary });
+    logger.info({ msg: "assessmentAttempt: reconcile finished", ...options, ...summary });
     return summary;
   } catch (error) {
     logger.error({ msg: "assessmentAttempt: reconcile failed", error: error.message });
     return null;
   } finally {
+    await client.query("SELECT pg_advisory_unlock($1)", [RECONCILE_LOCK_ID]).catch(() => {});
+    await closeLockClient(client);
+  }
+};
+
+/**
+ * Takes the reconcile lock and starts a run in the background. Returns
+ * { started: true, done } (done resolves to the summary, or null on error) or
+ * { started: false, reason: "running" | "unavailable" }.
+ * Only one portal instance runs at a time (Postgres advisory lock held on one
+ * dedicated connection), whether the run comes from the cron or an admin.
+ *  - resendEnabled: re-send attempts that have no score (default RESEND_ENABLED)
+ *  - checkOnly: only read scores and mark found ones scored; nothing else changes
+ *  - manual: an admin's run, takes every pending row whatever its age
+ */
+const startReconcile = async ({
+  resendEnabled = RESEND_ENABLED, checkOnly = false, manual = false, maxRunMs = MAX_RUN_MINUTES * 60 * 1000,
+} = {}) => {
+  if (!enabled && !(await ensureTable())) {
+    return { started: false, reason: "unavailable" };
+  }
+  let client;
+  try {
+    client = await connectLockClient();
+    const { rows } = await client.query("SELECT pg_try_advisory_lock($1) AS locked", [RECONCILE_LOCK_ID]);
+    if (!(rows[0] && rows[0].locked)) {
+      logger.info({ msg: "assessmentAttempt: reconcile already running on another instance, skipping" });
+      await closeLockClient(client);
+      return { started: false, reason: "running" };
+    }
+  } catch (error) {
+    logger.error({ msg: "assessmentAttempt: reconcile failed", error: error.message });
     if (client) {
-      if (locked) {
-        await client.query("SELECT pg_advisory_unlock($1)", [RECONCILE_LOCK_ID]).catch(() => {});
-      }
       await closeLockClient(client);
     }
+    return { started: false, reason: "unavailable" };
+  }
+  return { started: true, done: runLocked(client, { resendEnabled: resendEnabled && !checkOnly, checkOnly, manual }, maxRunMs) };
+};
+
+/** Runs reconcile to the end; resolves to the summary, or null if it did not run. */
+const reconcile = async (options) => {
+  const run = await startReconcile(options);
+  return run.started ? run.done : null;
+};
+
+// ---- Admin API -------------------------------------------------------------
+
+const ADMIN_ROLES = ["SYSTEM_ADMINISTRATION", "ORG_ADMIN"];
+
+// Checked here, not only in the API whitelist, which is off when
+// PORTAL_API_WHITELIST_CHECK is not "true".
+const requireAdmin = (req, res, next) => {
+  const roles = (req.session && req.session.roles) || [];
+  if (ADMIN_ROLES.some((role) => roles.includes(role))) {
+    return next();
+  }
+  return res.status(403).json({ message: "Only admins can do this" });
+};
+
+const startHandler = (options) => async (req, res) => {
+  const run = await startReconcile({ ...options, manual: true });
+  if (!run.started) {
+    const running = run.reason === "running";
+    return res.status(running ? 409 : 503).json({
+      message: running ? "A run is already going, try again later" : "Attempt recording is not available",
+    });
+  }
+  logger.info({ msg: "assessmentAttempt: manual run started", by: req.session.userId, ...options });
+  return res.status(202).json({ message: "Started. The result is in the logs; see GET /assessment-attempts/v1/summary" });
+};
+
+/** POST /assessment-attempts/v1/check: reads scores, marks found attempts scored. */
+const checkNow = startHandler({ checkOnly: true });
+/** POST /assessment-attempts/v1/reconcile: the nightly job, run now. */
+const reconcileNow = startHandler({});
+
+/** GET /assessment-attempts/v1/summary: counts by status and the latest open rows. */
+const summary = async (req, res) => {
+  try {
+    const [{ rows: counts }, { rows: open }] = await Promise.all([
+      pool.query(`SELECT status, count(*)::int AS n FROM ${TABLE} GROUP BY status`),
+      pool.query(
+        `SELECT attempt_id, user_id, course_id, batch_id, content_id, save_status, status,
+                resend_count, last_error, created_at, checked_at
+           FROM ${TABLE} WHERE status <> 'scored' ORDER BY id DESC LIMIT 50`
+      ),
+    ]);
+    return res.json({ counts: Object.fromEntries(counts.map((row) => [row.status, row.n])), latestNotScored: open });
+  } catch (error) {
+    logger.error({ msg: "assessmentAttempt: could not read the summary", error: error.message });
+    return res.status(500).json({ message: "Could not read the summary" });
   }
 };
 
@@ -729,6 +808,11 @@ module.exports = {
   recordSaveStatus,
   recordScoresSeen,
   reconcile,
+  startReconcile,
+  requireAdmin,
+  checkNow,
+  reconcileNow,
+  summary,
   // exposed for tests
   buildResendRequest,
   MAX_ROWS,

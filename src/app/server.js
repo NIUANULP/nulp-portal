@@ -310,6 +310,7 @@ require("./routes/learnathonRoute.js")(app)
 require("./routes/userCountHelper.js")(app)
 require("./routes/bulkUploadRoute.js")(app)
 require("./routes/certificateVerifyRoute.js")(app) // public certificate QR verification
+require("./routes/assessmentAttemptRoute.js")(app) // admin: run the assessment attempt job now
 app.get('/getGeneralisedResourcesBundles/:lang/:fileName', proxyUtils.addCorsHeaders, getGeneralisedResourcesBundles);
 
 app.get('/v1/user/session/start/:deviceId', (req, res) => {
