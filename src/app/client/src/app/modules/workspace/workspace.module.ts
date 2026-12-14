@@ -18,7 +18,7 @@ import {
   PublishedPopupComponent, RequestChangesPopupComponent, LimitedPublishedComponent,
   AllContentComponent, FlagReviewerComponent, CollaboratingOnComponent,
   CollaborationContentFilterComponent, WorkspaceContentFilterComponent, AllTextbooksComponent, NewCollectionEditorComponent, 
-  EventCreateComponent, AllMyEventsComponent
+  EventCreateComponent, AllMyEventsComponent, BulkUploadQuestionsComponent
 } from './components';
 import { DateFilterXtimeAgoPipe } from './pipes';
 import { NgInviewModule } from 'angular-inport';
@@ -73,7 +73,8 @@ import  * as configData from '../../../environments/urlConfig';
     WorkspaceContentFilterComponent,
     NewCollectionEditorComponent,
     EventCreateComponent,
-    AllMyEventsComponent
+    AllMyEventsComponent,
+    BulkUploadQuestionsComponent
   ],
   providers: [WorkSpaceService, EditorService, BatchService, ReviewCommentsService, DateFilterXtimeAgoPipe]
 })

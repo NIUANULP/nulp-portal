@@ -122,6 +122,20 @@
         </div>
         <p class="workspaceinstuction">{{resourceService?.frmelmnts?.lbl?.assessmentdescription}}</p>
       </div>
+      <!--Bulk Upload Questions-->
+      <div class="three wide column" *ngIf='permissionService.permissionAvailable' appPermission
+        [permission]='assessmentRole'>
+        <div class="ui link card" routerLink="bulk-upload-questions" appTelemetryInteract
+          [telemetryInteractEdata]="{ id: 'bulkUploadQuestions', type: 'click', pageid: 'bulk-upload-questions'}">
+          <div class="content">
+            <div class="textcontent">
+              <i class='my-icon upload icon'></i>
+              <span class="my-text">Bulk Upload Questions</span>
+            </div>
+          </div>
+        </div>
+        <p class="workspaceinstuction">Upload CSV file containing questions</p>
+      </div>
     </div>
   </div>
   <div class="twelve wide column ">

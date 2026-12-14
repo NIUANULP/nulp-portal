@@ -1,0 +1,211 @@
+<sui-modal [mustScroll]="true" [isClosable]="false" [transitionDuration]="0" [size]="'normal'"
+    class="sb-modal sb-course-modal" appBodyScroll (dismissed)="goToCreate()" #modal>
+
+    <i class="icon close" (click)="modal.deny('denied')" tabindex="0">
+    </i>
+
+    <div>
+        <div *ngIf="currentStep === 'upload'">
+            <div class="sb-modal-header">
+                Bulk Upload Questions
+            </div>
+
+            <div class="sb-modal-content o-y-visible">
+
+                <p class="upload-description">
+                    Create multiple MCQ questions at once using a CSV file.
+                    Download the sample template, fill in your questions,
+                    and upload the completed file.
+                </p>
+
+                <div *ngIf="currentStep === 'upload'">
+                    <div class="bulk-upload-options">
+
+                        <!-- Download Sample -->
+                        <div class="upload-option">
+                            <div class="option-icon download-icon">
+                                <i class="download icon"></i>
+                            </div>
+
+                            <div class="option-details">
+                                <h4>Download Sample CSV</h4>
+                                <p>
+                                    Use our sample template to understand the required
+                                    columns and format.
+                                </p>
+
+                                <button type="button" class="sample-download-button" (click)="downloadSampleCsv()">
+                                    <i class="download icon"></i>
+                                    Download Sample
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Upload CSV -->
+                        <div class="upload-option">
+                            <div class="option-icon upload-icon">
+                                <i class="upload icon"></i>
+                            </div>
+
+                            <div class="option-details">
+                                <h4>Upload Your CSV</h4>
+                                <p>
+                                    Select the CSV file containing your MCQ questions.
+                                </p>
+
+                                <input #fileInput type="file" id="questionCsv" accept=".csv,text/csv"
+                                    class="hidden-file-input" (change)="onFileSelected($event)" />
+
+                                <label for="questionCsv" class="custom-file-button">
+                                    <i class="folder open outline icon"></i>
+                                    {{ selectedFile ? 'Choose Another File' : 'Choose CSV File' }}
+                                </label>
+
+                                <div class="selected-file" *ngIf="selectedFile">
+                                    <i class="file alternate outline icon"></i>
+                                    <span>{{ selectedFile.name }}</span>
+                                </div>
+
+                                <p class="file-hint">
+                                    Supported format: CSV
+                                </p>
+                            </div>
+                        </div>
+
+                    </div>
+                </div>
+            </div>
+
+            <div class="sb-modal-actions">
+                <button type="button" class="sb-btn sb-btn-normal sb-btn-primary"
+                    [disabled]="!selectedFile || showLoader" (click)="uploadQuestions()">
+
+                    {{ showLoader ? 'Uploading...' : 'Upload Questions' }}
+
+                </button>
+            </div>
+        </div>
+        <div *ngIf="currentStep === 'preview'">
+
+            <div class="sb-modal-header">
+                Review Questions
+            </div>
+
+            <div class="sb-modal-content">
+
+                <div class="question-list-header">
+                    {{ questions.length }} questions ready to create
+                </div>
+
+                <div class="question-list-container">
+                    <ol class="question-list">
+                        <li *ngFor="let question of questions; let i = index">
+                            <span class="question-number">{{ i + 1 }}.</span>
+                            <span class="question-text">{{ question.question }}</span>
+                        </li>
+                    </ol>
+                </div>
+
+            </div>
+
+            <div class="sb-modal-actions">
+
+                <button type="button" class="sb-btn sb-btn-normal sb-btn-secondary" (click)="currentStep = 'upload'">
+                    Cancel
+                </button>
+
+                <button type="button" class="sb-btn sb-btn-normal sb-btn-primary" [disabled]="showLoader"
+                    (click)="createMCQs()">
+                    {{ showLoader ? 'Creating...' : 'Create MCQs' }}
+                </button>
+
+            </div>
+
+        </div>
+        <div *ngIf="currentStep === 'validation-error'">
+
+            <div class="sb-modal-header">
+                CSV Validation Failed
+            </div>
+
+            <div class="sb-modal-content">
+
+                <div class="failure-message">
+                    {{ invalidQuestions.length }} question(s) contain validation errors.
+                    Please correct them in your CSV and upload again.
+                </div>
+
+                <div class="question-list-container">
+
+                    <div class="failed-question" *ngFor="let question of invalidQuestions">
+
+                        <div class="failed-question-title">
+                            <span class="failure-icon">✕</span>
+                            CSV Row {{ question.rowNumber }}
+                        </div>
+
+                        <div class="validation-question">
+                            {{ question.question || 'Question text is empty' }}
+                        </div>
+
+                        <ul class="validation-errors">
+                            <li *ngFor="let error of question.errors">
+                                {{ error }}
+                            </li>
+                        </ul>
+
+                    </div>
+
+                </div>
+
+            </div>
+
+            <div class="sb-modal-actions">
+                <button type="button" class="sb-btn sb-btn-normal sb-btn-primary" (click)="reUpload()">
+                    Re-upload CSV
+                </button>
+            </div>
+
+        </div>
+        <div *ngIf="currentStep === 'failure'" class="failed-questions">
+
+            <div class="sb-modal-header">
+                Question Creation Failed
+            </div>
+
+            <div class="sb-modal-content">
+
+                <div class="failure-message">
+                    Unable to create some questions. Please try again.
+                </div>
+
+                <p>
+                    {{ failedQuestions.length }} question(s) could not be created:
+                </p>
+
+                <div class="question-list-container">
+                    <ol class="question-list">
+                        <li *ngFor="let question of failedQuestions">
+                            <span class="failure-icon">✕</span>
+                            {{ question.question }}
+                        </li>
+                    </ol>
+                </div>
+
+            </div>
+
+            <div class="sb-modal-actions">
+                <button type="button" class="sb-btn sb-btn-normal sb-btn-secondary" (click)="currentStep = 'upload'">
+                    Cancel
+                </button>
+
+                <button type="button" class="sb-btn sb-btn-normal sb-btn-primary" (click)="createMCQs()"
+                    [disabled]="showLoader">
+                    {{ showLoader ? 'Retrying...' : 'Retry Failed Questions' }}
+                </button>
+            </div>
+
+        </div>
+    </div>
+
+</sui-modal>

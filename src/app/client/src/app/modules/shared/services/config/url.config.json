@@ -391,6 +391,10 @@
     },
     "EVENT":{
       "RETIRE":"custom_event/event/retire"
+    },
+    "QUESTIONS": {
+      "CSV_UPLOAD": "upload/questions/csv-upload",
+      "BULK_CREATE": "upload/questions/bulk-create"
     }
 
   }

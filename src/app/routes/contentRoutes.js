@@ -15,6 +15,7 @@ const _ = require('lodash')
 const { logger } = require('@project-sunbird/logger');
 const bodyParser = require('body-parser')
 const isAPIWhitelisted = require('../helpers/apiWhiteList');
+const assessmentAttemptHelper = require('../helpers/assessmentAttemptHelper.js')
 
 module.exports = (app) => {
     app.all('/content/course/v1/search',
@@ -57,6 +58,9 @@ module.exports = (app) => {
             healthService.checkDependantServiceHealth(['CONTENT', 'CASSANDRA']),
             proxyUtils.verifyToken(),
             isAPIWhitelisted.isAllowed(),
+            // Keep a copy of each assessment attempt (state/update). Must stay
+            // after the owner check above, so only a learner's own attempts are kept.
+            assessmentAttemptHelper.captureAttempt,
             proxy(contentURL, {
                 limit: reqDataLimitOfContentUpload,
                 proxyReqOptDecorator: proxyUtils.decorateRequestHeaders(contentURL),
@@ -73,10 +77,13 @@ module.exports = (app) => {
                     try {
                         logger.info({ msg: '/content/* called - ' + req.method + ' - ' + req.url });
                         const data = JSON.parse(proxyResData.toString('utf8'));
+                        assessmentAttemptHelper.recordSaveStatus(req, proxyRes.statusCode, data)
+                        assessmentAttemptHelper.recordScoresSeen(req, proxyRes.statusCode, data)
                         if (req.method === 'GET' && proxyRes.statusCode === 404 && (typeof data.message === 'string' && data.message.toLowerCase() === 'API not found with these values'.toLowerCase())) res.redirect('/')
                         else return proxyUtils.handleSessionExpiry(proxyRes, proxyResData, req, res, data)
                     } catch (err) {
                         logger.error({ msg: 'content api user res decorator json parse error', proxyResData });
+                        assessmentAttemptHelper.recordSaveStatus(req, proxyRes.statusCode, null)
                         return proxyUtils.handleSessionExpiry(proxyRes, proxyResData, req, res)
                     }
                 }
