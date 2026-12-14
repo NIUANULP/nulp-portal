@@ -552,7 +552,7 @@ const isWorthResending = (saveStatus) =>
 
 const isTooOld = (row) => Date.now() - new Date(row.created_at).getTime() > MAX_PENDING_DAYS * 24 * 3600 * 1000;
 
-const processRow = async (callLms, row, scores, summary, { resendEnabled, checkOnly }) => {
+const processRow = async (callLms, row, scores, summary, { resendEnabled, checkOnly, manual }) => {
   const attempt = scores.get(row.attempt_id);
   if (attempt) {
     await markScored(row, attempt);
@@ -563,6 +563,10 @@ const processRow = async (callLms, row, scores, summary, { resendEnabled, checkO
   } else if (!isWorthResending(row.save_status)) {
     await markFailed(row, `not re-sent, the save was refused: ${row.save_status}`);
     summary.failed += 1;
+  } else if (row.resend_count >= MAX_RESENDS && manual) {
+    // A manual run has no wait between re-sends, so it never gives up on an
+    // attempt; the nightly job does, after its normal wait.
+    summary.notScored += 1;
   } else if (row.resend_count >= MAX_RESENDS) {
     await markFailed(row, `no score after ${MAX_RESENDS} re-sends`);
     summary.failed += 1;
@@ -741,7 +745,8 @@ const reconcile = async (options) => {
 
 // ---- Admin API -------------------------------------------------------------
 
-const ADMIN_ROLES = ["SYSTEM_ADMINISTRATION", "ORG_ADMIN"];
+// Platform admins only: the job and the summary cover every organisation.
+const ADMIN_ROLES = ["SYSTEM_ADMINISTRATION"];
 
 // Checked here, not only in the API whitelist, which is off when
 // PORTAL_API_WHITELIST_CHECK is not "true".
@@ -808,7 +813,6 @@ module.exports = {
   recordSaveStatus,
   recordScoresSeen,
   reconcile,
-  startReconcile,
   requireAdmin,
   checkNow,
   reconcileNow,

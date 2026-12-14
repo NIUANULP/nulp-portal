@@ -659,6 +659,14 @@ describe('assessmentAttemptHelper', () => {
       expect(sqlCalls(pool.query, 'SELECT id')[0].args[1]).to.deep.equal([0, 0, 500, 0]);
     });
 
+    it('never gives up on an attempt in a manual run, even after the last re-send', async () => {
+      const lms = makeLms();
+      const { pool, summary } = await runWith([pendingRow({ resend_count: 2 })], lms, { resendEnabled: true, manual: true });
+      expect(summary).to.include({ failed: 0, notScored: 1, resent: 0 });
+      expect(sqlCalls(pool.query, "status = 'failed'")).to.have.length(0);
+      expect(lmsCalls(lms, STATE_UPDATE)).to.have.length(0);
+    });
+
     describe('check only', () => {
       it('marks a found score and leaves the rest untouched, without re-sending', async () => {
         const lms = makeLms({ scores: [{ attemptId: 'attempt-1', totalScore: 3, totalMaxScore: 5 }] });
@@ -692,7 +700,7 @@ describe('assessmentAttemptHelper', () => {
 
     it('lets only admins through', async () => {
       const helper = await loadHelper(makePool());
-      for (const [roles, allowed] of [[['PUBLIC'], false], [undefined, false], [['PUBLIC', 'ORG_ADMIN'], true], [['SYSTEM_ADMINISTRATION'], true]]) {
+      for (const [roles, allowed] of [[['PUBLIC'], false], [undefined, false], [['PUBLIC', 'ORG_ADMIN'], false], [['PUBLIC', 'SYSTEM_ADMINISTRATION'], true]]) {
         const next = sinon.stub();
         const response = res();
         helper.requireAdmin({ session: { roles } }, response, next);
