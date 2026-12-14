@@ -92,6 +92,7 @@ const selectOnce = (rows) => {
   };
 };
 
+const lmsCalls = (axios, path) => axios.getCalls().filter((call) => call.args[0].url.endsWith(path));
 const sqlCalls = (stub, fragment) => stub.getCalls().filter((call) => call.args[0].includes(fragment));
 
 describe('assessmentAttemptHelper', () => {
@@ -364,7 +365,6 @@ describe('assessmentAttemptHelper', () => {
   });
 
   describe('reconcile', () => {
-    const lmsCalls = (axios, path) => axios.getCalls().filter((call) => call.args[0].url.endsWith(path));
     const runWith = async (rows, lms, options) => {
       const pool = makePool({ query: { 'SELECT id': selectOnce(rows), 'SELECT events': { rows: [{ events: [{ eid: 'ASSESS' }] }] } } });
       const helper = await loadHelper(pool, lms);
@@ -652,6 +652,95 @@ describe('assessmentAttemptHelper', () => {
       const lockClientSql = pool.client.query.getCalls().map((call) => call.args[0]);
       expect(lockClientSql[lockClientSql.length - 1]).to.include('pg_advisory_unlock');
       expect(pool.client.end.callCount).to.equal(2); // ensureTable + reconcile
+    });
+
+    it('takes every pending row in a manual run (no minimum age, no re-check wait)', async () => {
+      const { pool } = await runWith([], makeLms(), { manual: true });
+      expect(sqlCalls(pool.query, 'SELECT id')[0].args[1]).to.deep.equal([0, 0, 500, 0]);
+    });
+
+    it('never gives up on an attempt in a manual run, even after the last re-send', async () => {
+      const lms = makeLms();
+      const { pool, summary } = await runWith([pendingRow({ resend_count: 2 })], lms, { resendEnabled: true, manual: true });
+      expect(summary).to.include({ failed: 0, notScored: 1, resent: 0 });
+      expect(sqlCalls(pool.query, "status = 'failed'")).to.have.length(0);
+      expect(lmsCalls(lms, STATE_UPDATE)).to.have.length(0);
+    });
+
+    describe('check only', () => {
+      it('marks a found score and leaves the rest untouched, without re-sending', async () => {
+        const lms = makeLms({ scores: [{ attemptId: 'attempt-1', totalScore: 3, totalMaxScore: 5 }] });
+        const { pool, summary } = await runWith([
+          pendingRow(),
+          pendingRow({ id: '8', attempt_id: 'attempt-2', resend_count: 2, created_at: '2020-01-01T00:00:00Z' }),
+        ], lms, { resendEnabled: true, checkOnly: true });
+        expect(summary).to.include({ scored: 1, notScored: 1, resent: 0, failed: 0 });
+        expect(lmsCalls(lms, STATE_UPDATE)).to.have.length(0);
+        // only the scored row is written
+        const writes = pool.query.getCalls().filter((call) => call.args[0].trim().startsWith('UPDATE'));
+        expect(writes).to.have.length(1);
+        expect(writes[0].args[0]).to.include("status = 'scored'");
+      });
+
+      it('leaves rows untouched when the login fails', async () => {
+        const lms = makeLms({ login: () => Promise.reject(new Error('down')) });
+        const { pool, summary } = await runWith([pendingRow({ created_at: '2020-01-01T00:00:00Z' })], lms, { checkOnly: true });
+        expect(summary).to.include({ errors: 1, failed: 0 });
+        expect(pool.query.getCalls().filter((call) => call.args[0].trim().startsWith('UPDATE'))).to.have.length(0);
+      });
+    });
+  });
+
+  describe('admin API', () => {
+    const res = () => {
+      const r = { status: sinon.stub(), json: sinon.stub() };
+      r.status.returns(r);
+      return r;
+    };
+
+    it('lets only admins through', async () => {
+      const helper = await loadHelper(makePool());
+      for (const [roles, allowed] of [[['PUBLIC'], false], [undefined, false], [['PUBLIC', 'ORG_ADMIN'], false], [['PUBLIC', 'SYSTEM_ADMINISTRATION'], true]]) {
+        const next = sinon.stub();
+        const response = res();
+        helper.requireAdmin({ session: { roles } }, response, next);
+        expect(next.called).to.equal(allowed);
+        expect(response.status.calledWith(403)).to.equal(!allowed);
+      }
+    });
+
+    it('starts a manual check-only run and answers at once', async () => {
+      const lms = makeLms();
+      const pool = makePool({ query: { 'SELECT id': selectOnce([pendingRow()]) } });
+      const helper = await loadHelper(pool, lms);
+      const response = res();
+      await helper.checkNow({ session: { userId: 'admin-1' } }, response);
+      expect(response.status.calledWith(202)).to.equal(true);
+      // wait for the background run to finish (lock connection closed: ensureTable + run)
+      for (let i = 0; i < 100 && pool.client.end.callCount < 2; i += 1) {
+        await flush();
+      }
+      expect(pool.client.end.callCount).to.equal(2);
+      expect(sqlCalls(pool.query, 'SELECT id')[0].args[1]).to.deep.equal([0, 0, 500, 0]);
+      expect(lmsCalls(lms, STATE_UPDATE)).to.have.length(0);
+    });
+
+    it('answers 409 when a run is already going', async () => {
+      const helper = await loadHelper(makePool({ locked: false }));
+      const response = res();
+      await helper.reconcileNow({ session: { userId: 'admin-1' } }, response);
+      expect(response.status.calledWith(409)).to.equal(true);
+    });
+
+    it('returns counts by status and the latest rows without a score', async () => {
+      const pool = makePool({ query: {
+        'GROUP BY status': { rows: [{ status: 'pending', n: 2 }, { status: 'scored', n: 3 }] },
+        "status <> 'scored' ORDER BY": { rows: [{ attempt_id: 'attempt-1' }] },
+      } });
+      const helper = await loadHelper(pool);
+      const response = res();
+      await helper.summary({}, response);
+      expect(response.json.firstCall.args[0]).to.deep.equal({ counts: { pending: 2, scored: 3 }, latestNotScored: [{ attempt_id: 'attempt-1' }] });
     });
   });
 });
